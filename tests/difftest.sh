@@ -378,6 +378,11 @@ for spec in "cd-hit-est|$DATA/dna_mixed.fna|-c 0.90 -n 8 -M 14|1" \
   fi
 done
 
+# Length-cliff regression (`len < min_red` stale k-mer buffer compatibility under -aL)
+est "$DATA/dna_length_cliff.fna" "est_length_cliff_t1" -c 0.95 -n 7 -b 10 -mask N -aL 0.7 -aS 0.7 -T 1
+thread_case cd-hit-est "$DATA/dna_length_cliff.fna" "thr_length_cliff" -c 0.95 -n 7 -b 10 -mask N -aL 0.7 -aS 0.7
+thread_case cd-hit-est "$DATA/dna_length_cliff.fna" "thr_length_cliff_m15" -c 0.95 -n 7 -b 10 -mask N -aL 0.7 -aS 0.7 -M 15
+
 # 2D under threads, likewise against the C++ -T 1 output
 for t in 2 4 8; do
   c="$WORK/c.thr2d"; r="$WORK/r.thr2d.$t"

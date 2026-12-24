@@ -177,6 +177,23 @@ const WORD_BLOCK0: u32 = 7;
 /// Sentinel for "this word has no entries".
 const NO_BLOCK: u32 = u32::MAX;
 
+/// High-bit tag in `row_head`: when set (and `!= NO_BLOCK`), the word has exactly one
+/// entry stored inline as `INLINE_TAG | (count << 24) | index`, eliminating an arena
+/// allocation and dependent DRAM load for long-tail k-mers.
+const INLINE_TAG: u32 = 0x8000_0000;
+const INLINE_MAX_IDX: u32 = 0x00FF_FFFF;
+const INLINE_MAX_CNT: i32 = 126;
+
+/// Compute the reverse-complement base-4 k-mer code in registers (0 memory, 0 cache misses).
+#[inline(always)]
+pub fn revcomp_kmer(code: u32, naa: u32) -> u32 {
+    let mut x = !code;
+    x = ((x & 0x3333_3333) << 2) | ((x >> 2) & 0x3333_3333);
+    x = ((x & 0x0F0F_0F0F) << 4) | ((x >> 4) & 0x0F0F_0F0F);
+    x = x.swap_bytes();
+    x >> (32 - 2 * naa)
+}
+
 /// Capacity of a block of size class `k`.
 #[inline]
 fn word_block_cap(k: u32) -> u32 {
@@ -191,26 +208,24 @@ fn word_block_class(cap: u32) -> u32 {
 
 /// `class WordTable`
 pub struct WordTable {
-    /// `indexCounts`: for each word code, the arena offset of its block of entries
-    /// (`NO_BLOCK` when the word has none).
-    ///
-    /// Upstream gives every word its own `NVector<IndexCount>` -- a 16-byte header plus a
-    /// separately `realloc`ed block. At protein's 4,084,101 words that is 65 MB of headers,
-    /// all of it hit at random by `count_words`, the hottest loop in the program; a Rust
-    /// `Vec` header would make it 98 MB. Keeping one 4-byte arena offset per word shrinks
-    /// that random-access array 4x and removes the per-word allocation entirely, while a
-    /// row's entries stay contiguous -- which matters just as much, because the words that
-    /// dominate the loop are the ones with long entry lists.
+    /// `indexCounts`: for each word code, either `NO_BLOCK`, an inline single entry
+    /// (`INLINE_TAG | (count << 24) | index`), or the arena offset of its block of entries.
     row_head: Vec<u32>,
+    /// Touched word codes for O(active) clearing when the table is sparse.
+    used_words: Vec<u32>,
     /// The block arena. A block at offset `o` is `[{ index: cap, count: len }, entries..]`,
     /// so a row's length is on the same cache line as its first entries.
     arena: Vec<IndexCount>,
-    /// Blocks abandoned when a row outgrew them, by size class. A row that grows into class
-    /// `k` takes one of these before extending the arena, so the doubling costs no memory
-    /// beyond the largest block each row actually needs.
+    /// Blocks abandoned when a row outgrew them, by size class.
     free: Vec<Vec<u32>>,
     /// `sequences`: indices into `SequenceDB::sequences` (the C++ stores raw pointers).
     pub sequences: Vec<usize>,
+    /// Compact SoA representative lengths (parallel to `sequences`, monotonically non-increasing).
+    pub rep_len: Vec<i32>,
+    /// Compact SoA representative cluster IDs (parallel to `sequences`, monotonically increasing).
+    pub rep_cid: Vec<i32>,
+    /// Pre-encoded 4-mer / 2-mer representative arrays for SIMD diagonal scoring.
+    pub diag_cache: crate::simd_diag::RepDiagCache,
     /// `NAA`: word length.
     pub naa: i32,
     /// `NAAN`: number of rows in the table.
@@ -394,31 +409,32 @@ pub struct WorkingBuffer {
     pub look_counts: LookCounts,
     /// `indexMapping`
     pub index_mapping: Vec<u32>,
-    /// `score_mat` and `back_mat`, flattened to one allocation each with a uniform row
-    /// stride. Upstream keeps a `Vector<NVector<...>>` and grows rows individually; a flat
-    /// layout is equivalent because every cell `local_band_align` reads was written earlier
-    /// in the same call (the band borders are initialised before the sweep, and each row
-    /// only reads cells of itself and the row above that the sweep has already filled), so
-    /// no state carries between calls. It also removes a pointer chase and a bounds check
-    /// per cell access, and the per-row allocations.
+    /// Compact `u16` hit-count table for direct non-fragment counting when `aan_no < 65535`.
+    pub direct_counts: Vec<u16>,
+    /// Compacted unique `(word, count)` arrays (no `n == 0` holes, no `-1` entries).
+    pub unique_words: Vec<i32>,
+    pub unique_counts: Vec<u32>,
+    pub unique_words_comp: Vec<i32>,
+    /// Number of skipped (`-1`) k-mers from the last `encode_slice_dense` call; needed to
+    /// reproduce upstream's stale-buffer prefix slicing on `len < min_red` early returns.
+    pub last_skip: i32,
+    /// `score_mat` (kept for API compatibility; 2-row DP uses `dp_prev_*`/`dp_cur_*` below).
     pub score_mat: Vec<i64>,
     pub back_mat: Vec<u8>,
-    /// Row stride of `score_mat` / `back_mat`: the widest band seen so far.
+    /// 2-row DP score scratch buffers for `band_align_fast`.
+    pub dp_prev_i32: Vec<i32>,
+    pub dp_cur_i32: Vec<i32>,
+    pub dp_extra: Vec<i32>,
+    pub dp_prev_i64: Vec<i64>,
+    pub dp_cur_i64: Vec<i64>,
+    /// Row stride of `back_mat`: the widest band seen so far.
     pub dp_stride: usize,
-    /// `diag_score` and `diag_score2` packed into one word per diagonal: the low 32 bits
-    /// are `diag_score[d]`, the high 32 are `diag_score2[d]`.
-    ///
-    /// Upstream keeps two `int` arrays, but every access touches the same index in both.
-    /// Packing them halves the cache misses in `diag_test_*` -- where nearly all the time
-    /// goes at low identity thresholds -- and turns the innermost update into a single
-    /// 64-bit add instead of two read-modify-writes. Neither half can overflow into the
-    /// other: `diag_score` counts word hits on one diagonal (at most `len2`), and
-    /// `diag_score2` weights each by at most 4.
+    /// `diag_score` and `diag_score2` packed into one word per diagonal.
     pub diag_score: Vec<u64>,
     pub aan_list_comp: Vec<i32>,
     pub seqi_comp: Vec<u8>,
-    /// Scratch for the vectorised nucleotide diagonal test (see `simd_diag`).
-    pub simd: SimdDiag,
+    /// Scratch for the multi-ISA vectorised diagonal test (`src/simd_diag.rs`).
+    pub simd: crate::simd_diag::SimdDiag,
     pub total_bytes: i32,
 }
 
@@ -1367,6 +1383,39 @@ pub fn diag_test_aapn(
     required_aa1: i32,
     options: &Options,
 ) -> i32 {
+    diag_test_aapn_cached(
+        naa1,
+        iseq2,
+        None,
+        len1,
+        len2,
+        buffer,
+        best_sum,
+        band_width,
+        band_left,
+        band_center,
+        band_right,
+        required_aa1,
+        options,
+    )
+}
+
+#[inline]
+pub fn diag_test_aapn_cached(
+    naa1: i32,
+    iseq2: &[u8],
+    cached_aa: Option<&[u16]>,
+    len1: i32,
+    len2: i32,
+    buffer: &mut WorkingBuffer,
+    best_sum: &mut i32,
+    band_width: i32,
+    band_left: &mut i32,
+    band_center: &mut i32,
+    band_right: &mut i32,
+    required_aa1: i32,
+    options: &Options,
+) -> i32 {
     let nall = len1 + len2 - 1;
     if nall as usize > buffer.diag_score.len() {
         bomb_error("in diag_test_aapn, MAX_DIAG reached");
@@ -1384,12 +1433,16 @@ pub fn diag_test_aapn(
     }; // on dec 21 2001
     let band_e = nall - band_b;
 
-    // Upstream clears all `nall` diagonals before counting. Only `[band_b, band_e]` is ever
-    // read back, though -- the scans below never look outside it -- so clearing just that
-    // range is equivalent. Counting is the expensive half; on AVX-512 hardware the
-    // vectorised form computes the same packed counters for this readable range and skips
-    // the scalar scatter loop.
-    let simd_done = simd_diag_count_aa(&mut buffer.simd, naa1, iseq2, len1, len2, band_b, band_e);
+    let simd_done = crate::simd_diag::simd_diag_count_aa(
+        &mut buffer.simd,
+        naa1,
+        iseq2,
+        cached_aa,
+        len1,
+        len2,
+        band_b,
+        band_e,
+    );
     if simd_done {
         let cnt = &buffer.simd.cnt;
         let cpx = &buffer.simd.cpx;
@@ -1537,477 +1590,6 @@ pub fn diag_test_aapn(
 }
 // END diag_test_aapn
 
-/// Scratch for the vectorised form of the nucleotide diagonal test.
-///
-/// The scalar loop walks the representative's 4-mers, looks each one up in an index of the
-/// query, and scatters an increment onto the diagonal each hit lies on. That is a
-/// dependent, branchy read-modify-write per hit, and at low identity thresholds it is
-/// almost the entire program.
-///
-/// The same two counters can be computed transposed instead: for a diagonal offset `o`,
-/// `cnt[o]` is the number of query positions `b` where the query's 4-mer equals the
-/// representative's at `b + o`, and `cpx[o]` sums the complexity weight over those. That
-/// vectorises across `o` -- compare one broadcast query code against 64 representative
-/// codes at a time -- with no scatter and no data-dependent branch.
-///
-/// Two details make it exact rather than approximate:
-///
-/// * The weight is computed upstream from the *representative's* 4-mer, but it is only
-///   ever added when the two 4-mers are equal, so it equals the *query's* weight. That
-///   turns it into a per-`b` scalar, which is what allows grouping by weight below.
-/// * A 4-mer packs into a byte as `q0<<6 | q1<<4 | q2<<2 | q3`, and `TTTT` is `0xFF` --
-///   the same value used to mark positions containing `N`. Hence two copies of the
-///   representative: `ra` marks skipped positions `0xFF` and serves every query code
-///   except `TTTT`, and `rb` marks them `0x00` and serves `TTTT`.
-// Everything below is only reachable through the x86_64 kernel; on other targets
-// `simd_diag_count` declines before touching any of it.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-#[derive(Default)]
-pub struct SimdDiag {
-    /// Protein query 2-mers grouped by complexity weight 1..=2.
-    ///
-    /// Each entry is `position | (code << 32)`.
-    aa_grp: [Vec<u64>; 3],
-    /// Query positions grouped by complexity weight 1..=4, and their packed 4-mer codes.
-    grp_b: [Vec<u32>; 5],
-    grp_c: [Vec<u8>; 5],
-    /// The representative's packed codes, padded, in the two sentinel flavours.
-    aa_rep: Vec<u16>,
-    ra: Vec<u8>,
-    rb: Vec<u8>,
-    /// Per-diagonal accumulators, indexed from `band_b`.
-    cnt: Vec<u16>,
-    cpx: Vec<u16>,
-}
-
-/// Longest query the `u16` accumulators can take: `cpx` adds up to 4 per matching position.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-const SIMD_DIAG_MAX_LEN1: i32 = 16383;
-
-/// Whether this CPU has the instructions the kernel needs. Probed once.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn simd_diag_supported() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::sync::OnceLock;
-        static OK: OnceLock<bool> = OnceLock::new();
-        *OK.get_or_init(|| {
-            is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
-        })
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
-impl SimdDiag {
-    /// Group the query's protein 2-mer codes by complexity weight. Called once per query
-    /// strand, from `compute_aap`, so the vector diagonal test does no per-candidate query
-    /// indexing work.
-    fn prepare_query_aa(&mut self, seqi: &[u8], size: i32, naa1: i32) {
-        for v in 0..3 {
-            self.aa_grp[v].clear();
-        }
-        let nq = size - 1;
-        if nq <= 0 {
-            return;
-        }
-        for b in 0..nq as usize {
-            let c0 = seqi[b];
-            let c1 = seqi[b + 1];
-            let code = (c0 as i32 * naa1 + c1 as i32) as u16;
-            let w = 1 + (c0 != c1) as usize;
-            self.aa_grp[w].push((b as u64) | ((code as u64) << 32));
-        }
-    }
-
-    /// Group the query's 4-mer codes by complexity weight. Called once per query strand,
-    /// from `compute_aap2`, so it costs nothing per candidate.
-    fn prepare_query(&mut self, seqi: &[u8], size: i32) {
-        for v in 0..5 {
-            self.grp_b[v].clear();
-            self.grp_c[v].clear();
-        }
-        let nq = size - 3;
-        if nq <= 0 {
-            return;
-        }
-        for b in 0..nq as usize {
-            let c0 = seqi[b];
-            let c1 = seqi[b + 1];
-            let c2 = seqi[b + 2];
-            let c3 = seqi[b + 3];
-            if (c0 | c1 | c2 | c3) >= 4 {
-                continue; // the scalar loop skips these too
-            }
-            let code = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
-            let w = 1 + (c0 != c1) as usize + (c1 != c2) as usize + (c2 != c3) as usize;
-            self.grp_b[w].push(b as u32);
-            self.grp_c[w].push(code);
-        }
-    }
-}
-
-/// Protein version of [`simd_diag_kernel`], operating on 2-mer codes in 16-bit lanes.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn simd_diag_aa_kernel<const NT: usize>(
-    simd: &SimdDiag,
-    rep: *const u16,
-    porg: isize,
-    o0: isize,
-    cnt: *mut u16,
-    cpx: *mut u16,
-) {
-    use core::arch::x86_64::*;
-    let ones = std::hint::black_box(_mm512_set1_epi16(1));
-    let mut acc1 = [_mm512_setzero_si512(); NT];
-    let mut acc2 = [_mm512_setzero_si512(); NT];
-    macro_rules! count_group_into {
-        ($w:literal, $acc:expr) => {{
-            let query = &simd.aa_grp[$w];
-            let nb = query.len();
-            for i in 0..nb {
-                let entry = *query.get_unchecked(i);
-                let b = entry as u32 as isize;
-                let qc = (entry >> 32) as u16;
-                let p = rep.offset(porg + b + o0);
-                let qv = _mm512_set1_epi16(qc as i16);
-                for (t, a) in $acc.iter_mut().enumerate() {
-                    let rv = _mm512_loadu_si512(p.add(t * 32) as *const __m512i);
-                    let k = _mm512_cmpeq_epi16_mask(qv, rv);
-                    *a = _mm512_mask_add_epi16(*a, k, *a, ones);
-                }
-            }
-        }};
-    }
-    count_group_into!(1, acc1);
-    count_group_into!(2, acc2);
-    for t in 0..NT {
-        let cp = cnt.add(t * 32);
-        let pp = cpx.add(t * 32);
-        let cnt_add = _mm512_add_epi16(acc1[t], acc2[t]);
-        let cpx_add = _mm512_add_epi16(acc1[t], _mm512_add_epi16(acc2[t], acc2[t]));
-        _mm512_storeu_si512(cp as *mut __m512i, cnt_add);
-        _mm512_storeu_si512(pp as *mut __m512i, cpx_add);
-    }
-}
-
-/// Pick the unrolled protein kernel for `span`, chunking when needed.
-#[cfg(target_arch = "x86_64")]
-unsafe fn simd_diag_aa_dispatch(
-    simd: &SimdDiag,
-    rep: *const u16,
-    porg: isize,
-    o0: isize,
-    span: usize,
-    cnt: *mut u16,
-    cpx: *mut u16,
-) {
-    macro_rules! call {
-        ($($n:literal),*) => {
-            match span.div_ceil(32) {
-                $( $n => return simd_diag_aa_kernel::<$n>(simd, rep, porg, o0, cnt, cpx), )*
-                _ => {}
-            }
-        };
-    }
-    call!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
-    let mut done = 0usize;
-    while done < span {
-        let take = (span - done).min(16 * 32);
-        simd_diag_aa_dispatch(
-            simd,
-            rep,
-            porg,
-            o0 + done as isize,
-            take,
-            cnt.add(done),
-            cpx.add(done),
-        );
-        done += take;
-    }
-}
-
-/// Fill `simd.cnt/cpx` for protein 2-mers using the vectorised counter.
-fn simd_diag_count_aa(
-    simd: &mut SimdDiag,
-    naa1: i32,
-    iseq2: &[u8],
-    len1: i32,
-    len2: i32,
-    band_b: i32,
-    band_e: i32,
-) -> bool {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (simd, naa1, iseq2, len1, len2, band_b, band_e);
-        false
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if len1 > SIMD_DIAG_MAX_LEN1 || !simd_diag_supported() {
-            return false;
-        }
-        if band_b > band_e || len2 < 2 || len1 < 2 {
-            return false;
-        }
-        let nr = (len2 - 1) as usize;
-        let nq = (len1 - 1) as usize;
-        let span = (band_e - band_b + 1) as usize;
-        let o0 = band_b as isize - len1 as isize + 1;
-
-        let porg = nq + 32 + o0.unsigned_abs();
-        let total = porg + nr + span + nq + 64;
-        if simd.aa_rep.len() < total {
-            simd.aa_rep.resize(total, u16::MAX);
-        }
-        for j in 0..nr {
-            let code = iseq2[j] as i32 * naa1 + iseq2[j + 1] as i32;
-            simd.aa_rep[porg + j] = code as u16;
-        }
-
-        let acc = span + 64;
-        if simd.cnt.len() < acc {
-            simd.cnt.resize(acc, 0);
-            simd.cpx.resize(acc, 0);
-        }
-        let mut cnt = std::mem::take(&mut simd.cnt);
-        let mut cpx = std::mem::take(&mut simd.cpx);
-        unsafe {
-            simd_diag_aa_dispatch(
-                simd,
-                simd.aa_rep.as_ptr(),
-                porg as isize,
-                o0,
-                span,
-                cnt.as_mut_ptr(),
-                cpx.as_mut_ptr(),
-            );
-        }
-
-        simd.cnt = cnt;
-        simd.cpx = cpx;
-        // Keep the reusable representative buffer sentinel-clean. That avoids filling the
-        // much larger prefix/suffix on every candidate while preserving the exact load
-        // semantics: positions outside the current representative are `u16::MAX`.
-        simd.aa_rep[porg..porg + nr].fill(u16::MAX);
-        true
-    }
-}
-
-/// The kernel: for each query position in one weight group, compare its broadcast 4-mer
-/// code against `NT * 64` representative codes and accumulate matches per diagonal.
-///
-/// Accumulators are 8-bit and flushed to the 16-bit totals every 255 positions, which is
-/// what keeps the inner loop to one compare and one masked add per 64 diagonals.
-///
-/// # Safety
-/// `ra`/`rb` must be readable for `porg + b + o0 + NT*64 + 64` bytes for every `b` in the
-/// groups, and `cnt`/`cpx` must hold at least `NT * 64` elements. `prepare_rep` and
-/// `simd_diag_count` together establish both.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn simd_diag_kernel<const NT: usize>(
-    simd: &SimdDiag,
-    ra: *const u8,
-    rb: *const u8,
-    porg: isize,
-    o0: isize,
-    cnt: *mut u16,
-    cpx: *mut u16,
-) {
-    use core::arch::x86_64::*;
-    // Without the barrier LLVM rewrites the masked add into `vpmovm2b` + `vpsubb`, two
-    // uops where one will do; this loop is issue-bound, so that costs ~15%.
-    let ones = std::hint::black_box(_mm512_set1_epi8(1));
-    for w in 1..5usize {
-        let bs = &simd.grp_b[w];
-        let cs = &simd.grp_c[w];
-        let nb = bs.len();
-        let wv = _mm512_set1_epi16(w as i16);
-        let mut i = 0usize;
-        while i < nb {
-            let stop = (i + 255).min(nb);
-            let mut acc = [_mm512_setzero_si512(); NT];
-            while i < stop {
-                let qc = *cs.get_unchecked(i);
-                let b = *bs.get_unchecked(i) as isize;
-                // `TTTT` packs to 0xFF, the same byte that marks a skipped position, so it
-                // reads the copy where skipped positions are 0x00 instead.
-                let base = if qc == 0xFF { rb } else { ra };
-                let p = base.offset(porg + b + o0);
-                let qv = _mm512_set1_epi8(qc as i8);
-                for (t, a) in acc.iter_mut().enumerate() {
-                    let rv = _mm512_loadu_si512(p.add(t * 64) as *const __m512i);
-                    let k = _mm512_cmpeq_epi8_mask(qv, rv);
-                    *a = _mm512_mask_add_epi8(*a, k, *a, ones);
-                }
-                i += 1;
-            }
-            for (t, a) in acc.iter().enumerate() {
-                let lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(*a));
-                let hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(*a, 1));
-                let cp = cnt.add(t * 64);
-                let pp = cpx.add(t * 64);
-                let c0 = _mm512_loadu_si512(cp as *const __m512i);
-                let c1 = _mm512_loadu_si512(cp.add(32) as *const __m512i);
-                _mm512_storeu_si512(cp as *mut __m512i, _mm512_add_epi16(c0, lo));
-                _mm512_storeu_si512(cp.add(32) as *mut __m512i, _mm512_add_epi16(c1, hi));
-                let q0 = _mm512_loadu_si512(pp as *const __m512i);
-                let q1 = _mm512_loadu_si512(pp.add(32) as *const __m512i);
-                _mm512_storeu_si512(
-                    pp as *mut __m512i,
-                    _mm512_add_epi16(q0, _mm512_mullo_epi16(lo, wv)),
-                );
-                _mm512_storeu_si512(
-                    pp.add(32) as *mut __m512i,
-                    _mm512_add_epi16(q1, _mm512_mullo_epi16(hi, wv)),
-                );
-            }
-        }
-    }
-}
-
-/// Pick the unrolled kernel for `span`, chunking when the span exceeds the widest one.
-///
-/// # Safety
-/// As [`simd_diag_kernel`].
-#[cfg(target_arch = "x86_64")]
-unsafe fn simd_diag_dispatch(
-    simd: &SimdDiag,
-    ra: *const u8,
-    rb: *const u8,
-    porg: isize,
-    o0: isize,
-    span: usize,
-    cnt: *mut u16,
-    cpx: *mut u16,
-) {
-    macro_rules! call {
-        ($($n:literal),*) => {
-            match span.div_ceil(64) {
-                $( $n => return simd_diag_kernel::<$n>(simd, ra, rb, porg, o0, cnt, cpx), )*
-                _ => {}
-            }
-        };
-    }
-    call!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
-    let mut done = 0usize;
-    while done < span {
-        let take = (span - done).min(16 * 64);
-        simd_diag_dispatch(
-            simd,
-            ra,
-            rb,
-            porg,
-            o0 + done as isize,
-            take,
-            cnt.add(done),
-            cpx.add(done),
-        );
-        done += take;
-    }
-}
-
-/// Fill `simd.cnt/cpx` with the same counters the scalar loop in `diag_test_aapn_est`
-/// would produce, using the vectorised kernel. Returns `false` when it declines, in which
-/// case the caller must run the scalar loop.
-///
-/// Only the *counting* is replaced; everything downstream -- the band scan, the trimming,
-/// `best_sum` -- reads `diag_score` exactly as before.
-fn simd_diag_count(
-    simd: &mut SimdDiag,
-    iseq2: &[u8],
-    len1: i32,
-    len2: i32,
-    band_b: i32,
-    band_e: i32,
-) -> bool {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // Not a translation artefact: the vectorised counter is an addition to the port,
-        // and off x86-64 there is no kernel to dispatch to, so every argument is unused.
-        // Declining here makes the caller run the scalar loop, which is the only path the
-        // C++ has.
-        let _ = (simd, iseq2, len1, len2, band_b, band_e);
-        false
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // `cnt` can reach `len1` and `cpx` four times that; both are u16.
-        if len1 > SIMD_DIAG_MAX_LEN1 || !simd_diag_supported() {
-            return false;
-        }
-        if band_b > band_e || len2 < 4 || len1 < 4 {
-            return false;
-        }
-        let nr = (len2 - 3) as usize;
-        let nq = (len1 - 3) as usize;
-        let span = (band_e - band_b + 1) as usize;
-        let o0 = band_b as isize - len1 as isize + 1;
-
-        // Lay the representative's codes out with enough slack that every read the kernel
-        // makes -- `porg + b + o0 + t*64 + 63` for `b < nq` and `t*64 < span + 64` -- lands
-        // inside the buffer, whatever sign `o0` has.
-        let porg = nq + 64 + o0.unsigned_abs();
-        let total = porg + nr + span + nq + 128;
-        if simd.ra.len() < total {
-            simd.ra.resize(total, 0xFF);
-            simd.rb.resize(total, 0x00);
-        }
-        for j in 0..nr {
-            let c0 = iseq2[j];
-            let c1 = iseq2[j + 1];
-            let c2 = iseq2[j + 2];
-            let c3 = iseq2[j + 3];
-            if (c0 | c1 | c2 | c3) >= 4 {
-                continue; // skip N, exactly as the scalar loop does
-            }
-            let code = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
-            simd.ra[porg + j] = code;
-            simd.rb[porg + j] = code;
-        }
-
-        let acc = span + 128;
-        if simd.cnt.len() < acc {
-            simd.cnt.resize(acc, 0);
-            simd.cpx.resize(acc, 0);
-        }
-        simd.cnt[..acc].fill(0);
-        simd.cpx[..acc].fill(0);
-
-        // Take the accumulators out so the kernel can hold `&SimdDiag` and `&mut` output
-        // at the same time; they go straight back.
-        let mut cnt = std::mem::take(&mut simd.cnt);
-        let mut cpx = std::mem::take(&mut simd.cpx);
-        // SAFETY: `ra`/`rb` are `total` bytes and the padding above covers every offset the
-        // kernel forms; `cnt`/`cpx` hold `span + 128` elements, at least `NT * 64`.
-        unsafe {
-            simd_diag_dispatch(
-                simd,
-                simd.ra.as_ptr(),
-                simd.rb.as_ptr(),
-                porg as isize,
-                o0,
-                span,
-                cnt.as_mut_ptr(),
-                cpx.as_mut_ptr(),
-            );
-        }
-
-        simd.cnt = cnt;
-        simd.cpx = cpx;
-        // Keep both sentinel flavours clean between calls. Skipped representative
-        // positions are already sentinel values; valid positions written above are reset
-        // here, avoiding full-buffer clears on the next candidate.
-        simd.ra[porg..porg + nr].fill(0xFF);
-        simd.rb[porg..porg + nr].fill(0x00);
-        true
-    }
-}
-
 /// `diag_test_aapn_est`
 ///
 /// `buffer.taap` / `aap_begin` / `aap_list` must already describe seq1's 4-mers, i.e.
@@ -2024,6 +1606,43 @@ pub fn diag_test_aapn_est(
     band_center: &mut i32,
     band_right: &mut i32,
     required_aa1: i32,
+    options: &Options,
+) -> i32 {
+    diag_test_aapn_est_cached(
+        naa1,
+        iseq2,
+        None,
+        None,
+        len1,
+        len2,
+        buffer,
+        best_sum,
+        band_width,
+        band_left,
+        band_center,
+        band_right,
+        required_aa1,
+        0,
+        options,
+    )
+}
+
+#[inline]
+pub fn diag_test_aapn_est_cached(
+    naa1: i32,
+    iseq2: &[u8],
+    cached_est: Option<(&[u8], Option<&[u8]>)>,
+    cached_bp: Option<crate::bitplane_diag::RepBitplane<'_>>,
+    len1: i32,
+    len2: i32,
+    buffer: &mut WorkingBuffer,
+    best_sum: &mut i32,
+    band_width: i32,
+    band_left: &mut i32,
+    band_center: &mut i32,
+    band_right: &mut i32,
+    required_aa1: i32,
+    min_required_aas: i32,
     options: &Options,
 ) -> i32 {
     let nall = len1 + len2 - 1;
@@ -2055,31 +1674,40 @@ pub fn diag_test_aapn_est(
         }
     }
 
-    // Upstream clears all `nall` diagonals before counting. Only `[band_b, band_e]` is ever
-    // read back, though -- the scans below never look outside it -- so clearing just that
-    // range is equivalent and, at low identity thresholds where `band_b` is large and every
-    // representative becomes a candidate, is most of the work this function does. Counts
-    // that land outside the range are written and never read; the next call clears whatever
-    // part of the array it is going to read.
-    // Counting is the expensive half. The vectorised form computes the same two counters
-    // for every diagonal in `[band_b, band_e]` -- the only range anything downstream reads
-    // -- so when it runs the scalar loop is skipped and everything after this point is
-    // unchanged. It declines on non-AVX-512 hardware, and on queries long enough to
-    // overflow its 16-bit accumulators.
-    let simd_done = simd_diag_count(&mut buffer.simd, iseq2, len1, len2, band_b, band_e);
-    if simd_done {
-        let cnt = &buffer.simd.cnt;
-        let cpx = &buffer.simd.cpx;
-        let (mut score, left, center, right) =
-            finish_diag_band_u16(len1, nall, band_b, band_e, band_width, options, cnt, cpx);
-        if options.is_454 && (left > 0 || right < 0) {
-            score = 0;
+    let use_bp = options.cluster_thd >= 0.85;
+    let simd_status = crate::simd_diag::simd_diag_count_est(
+        &mut buffer.simd,
+        iseq2,
+        cached_est,
+        cached_bp,
+        len1,
+        len2,
+        band_b,
+        band_e,
+        band_width,
+        min_required_aas,
+        use_bp,
+    );
+    match simd_status {
+        crate::simd_diag::EstDiagStatus::EarlyReject => {
+            *best_sum = 0;
+            return OK_FUNC;
         }
-        *band_left = left;
-        *band_center = center;
-        *band_right = right;
-        *best_sum = score;
-        return OK_FUNC;
+        crate::simd_diag::EstDiagStatus::Done => {
+            let cnt = &buffer.simd.cnt;
+            let cpx = &buffer.simd.cpx;
+            let (mut score, left, center, right) =
+                finish_diag_band_u16(len1, nall, band_b, band_e, band_width, options, cnt, cpx);
+            if options.is_454 && (left > 0 || right < 0) {
+                score = 0;
+            }
+            *band_left = left;
+            *band_center = center;
+            *band_right = right;
+            *best_sum = score;
+            return OK_FUNC;
+        }
+        crate::simd_diag::EstDiagStatus::Fallback => {}
     }
 
     let taap = &buffer.taap;
@@ -2087,7 +1715,7 @@ pub fn diag_test_aapn_est(
     let aap_list = &buffer.aap_list;
     let diag_score = &mut buffer.diag_score;
 
-    if !simd_done {
+    {
         if band_b <= band_e {
             diag_score[band_b as usize..=band_e as usize].fill(0);
         }
@@ -2277,433 +1905,23 @@ pub fn local_band_align(
     buffer: &mut WorkingBuffer,
     options: &Options,
 ) -> i32 {
-    *iden_no = 0;
-
-    if band_right >= len2 || band_left <= -len1 || band_left > band_right {
-        return FAILED_FUNC;
-    }
-
-    // allocate mem for score_mat[len1][len2] etc
-    let band_width = band_right - band_left + 1;
-    let band_width1 = (band_width + 1) as usize;
-
-    // score_mat, back_mat [i][j]: i index of seqi (0 to len(seqi)-1), j index of band (0 to band_width-1)
-    let rows = len1 as usize + 1;
-    // One column of slack past `band_width1`: the sweep below slices `prev_s[j1 + 1]` for
-    // the whole `j1` range, and the last `j1` can be `band_width` itself. The extra column
-    // is never read -- the `j1 + 1 < band_width` guard rules it out -- it just lets the
-    // slice be formed without a special case.
-    if band_width1 + 1 > buffer.dp_stride {
-        buffer.dp_stride = band_width1 + 1;
-        buffer.score_mat.clear();
-        buffer.back_mat.clear();
-    }
-    let stride = buffer.dp_stride;
-    let need = rows * stride;
-    if buffer.score_mat.len() < need {
-        buffer.score_mat.resize(need, 0);
-        buffer.back_mat.resize(need, 0);
-    }
-    let score_mat = &mut buffer.score_mat;
-    let back_mat = &mut buffer.back_mat;
-
-    *best_score = 0;
-    /* seq1 is query, seq2 is rep
-                    seq2    len2 = 17       seq2    len2 = 17    seq2    len2 = 17
-                    01234567890123456       01234567890123456    01234567890123456
-         0          xxxxxxxxxxxxxxxxx \\\\\\XXXxxxxxxxxxxxxxx    xXXXXXXXxxxxxxxxx
-         1     \\\\\Xxxxxxxxxxxxxxxxx  \\\\\Xxx\xxxxxxxxxxxxx    xx\xxxxx\xxxxxxxx
-         2      \\\\X\xxxxxxxxxxxxxxx   \\\\Xxxx\xxxxxxxxxxxx    xxx\xxxxx\xxxxxxx
-    seq1 3       \\\Xx\xxxxxxxxxxxxxx    \\\Xxxxx\xxxxxxxxxxx    xxxx\xxxxx\xxxxxx
-    len1 4        \\Xxx\xxxxxxxxxxxxx     \\Xxxxxx\xxxxxxxxxx    xxxxx\xxxxx\xxxxx
-    = 11 5         \Xxxx\xxxxxxxxxxxx      \Xxxxxxx\xxxxxxxxx    xxxxxx\xxxxx\xxxx
-         6          Xxxxx\xxxxxxxxxxx       Xxxxxxxx\xxxxxxxx    xxxxxxx\xxxxx\xxx
-         7          x\xxxx\xxxxxxxxxx       x\xxxxxxx\xxxxxxx    xxxxxxxx\xxxxx\xx
-         8          xx\xxxx\xxxxxxxxx       xx\xxxxxxx\xxxxxx    xxxxxxxxx\xxxxx\x
-         9          xxx\xxxx\xxxxxxxx       xxx\xxxxxxx\xxxxx    xxxxxxxxxx\xxxxx\
-         0          xxxx\xxxx\xxxxxxx       xxxx\xxxxxxx\xxxx    xxxxxxxxxxx\xxxxx
-                    band_left < 0 (-6)      band_left < 0 (-6)   band_left >=0 (1)
-                    band_right < 0 (-1)     band_right >=0 (2)   band_right >=0(7)
-                    band_width 6            band_width 9         band_width 7
-         init score_mat, and iden_mat (place with upper 'X')
-       */
-
-    if band_left < 0 {
-        //set score to left border of the matrix within band
-        let tband = if band_right < 0 { band_right } else { 0 };
-        //for (k=band_left; k<tband; k++)
-        for k in band_left..=tband {
-            // fixed on 2006 11 14
-            let i = -k;
-            let j1 = k - band_left;
-            // penalty for leading gap opening = penalty for gap extension
-            // each of the left side query hunging residues give ext_gap (-1)
-            score_mat[i as usize * stride + j1 as usize] = (mat.ext_gap as i64) * i as i64;
-            back_mat[i as usize * stride + j1 as usize] = DP_BACK_TOP as u8;
-        }
-        back_mat[(-tband) as usize * stride + (tband - band_left) as usize] = DP_BACK_NONE as u8;
-    }
-
-    if band_right >= 0 {
-        //set score to top border of the matrix within band
-        let tband = if band_left > 0 { band_left } else { 0 };
-        for j in tband..=band_right {
-            let j1 = j - band_left;
-            score_mat[j1 as usize] = (mat.ext_gap as i64) * j as i64;
-            back_mat[j1 as usize] = DP_BACK_LEFT as u8;
-        }
-        back_mat[(tband - band_left) as usize] = DP_BACK_NONE as u8;
-    }
-
-    let gap_open = [mat.gap, mat.ext_gap];
-    let max_diag = band_center - band_left;
-    for i in 1..=len1 {
-        let mut j0 = 1 - band_left - i;
-        let mut j1max = len2 - band_left - i;
-        if j0 < 0 {
-            j0 = 0;
-        }
-        if j1max >= band_width {
-            j1max = band_width;
-        }
-        if j1max < j0 {
-            continue;
-        }
-        let j0u = j0 as usize;
-        let n = (j1max - j0 + 1) as usize;
-
-        // `iseq1[i-1]`, and hence its substitution-matrix row, is fixed across the sweep.
-        let ci = iseq1[(i - 1) as usize] as usize;
-        let mrow = &mat.matrix[ci];
-
-        // The two flat matrices have a uniform stride, so derive the hot-row pointers
-        // directly. The debug assertions preserve the bounds proof while keeping the release
-        // build out of slice-indexing and split-at setup on every DP row.
-        let cur_base = i as usize * stride;
-        let prev_base = cur_base - stride;
-        debug_assert!(prev_base + j0u + 1 + n <= score_mat.len());
-        debug_assert!(cur_base + j0u + n <= score_mat.len());
-        debug_assert!(prev_base + j0u + 1 + n <= back_mat.len());
-        debug_assert!(cur_base + j0u + n <= back_mat.len());
-
-        // The `j1 - 1` cell is whatever the previous iteration wrote, so carry it in a
-        // register; only the first iteration has to read it back, from the band border.
-        let score_p = score_mat.as_mut_ptr();
-        let back_p = back_mat.as_mut_ptr();
-        let mut left_s: i64 = if j0u > 0 {
-            unsafe { *score_p.add(cur_base + j0u - 1) }
-        } else {
-            0
-        };
-        let mut left_b: u8 = if j0u > 0 {
-            unsafe { *back_p.add(cur_base + j0u - 1) }
-        } else {
-            0
-        };
-
-        let seq2_base = (j0 + i + band_left - 1) as usize;
-        debug_assert!(seq2_base + n <= iseq2.len());
-        let ps_cur_p = unsafe { score_p.add(prev_base + j0u) };
-        let ps_next_p = unsafe { score_p.add(prev_base + j0u + 1) };
-        let pb_next_p = unsafe { back_p.add(prev_base + j0u + 1) };
-        let cs_out_p = unsafe { score_p.add(cur_base + j0u) };
-        let cb_out_p = unsafe { back_p.add(cur_base + j0u) };
-        let seq2_p = unsafe { iseq2.as_ptr().add(seq2_base) };
-        macro_rules! dp_cell {
-            ($k:expr, $j1:expr, $extra:expr, $do_left:expr, $do_top:expr) => {{
-                let k = $k;
-                let j1 = $j1;
-                let j = j1 + i + band_left;
-
-                // SAFETY: all pointers are derived from slices of length `n`, and `k < n`.
-                let cj = unsafe { *seq2_p.add(k) } as usize;
-                let mut sij = unsafe { *mrow.get_unchecked(cj) } as i64;
-                //int iden_ij = (ci == cj);
-
-                sij += $extra * (sij > 0) as i64;
-
-                let mut back = DP_BACK_LEFT_TOP as u8;
-                let mut best_score1 = unsafe { *ps_cur_p.add(k) } + sij;
-                let gap0 = gap_open[((i == len1) | (j == len2)) as usize];
-
-                if $do_left {
-                    let gap = if left_b == DP_BACK_LEFT as u8 {
-                        mat.ext_gap
-                    } else {
-                        gap0
-                    };
-                    let score = left_s + gap as i64;
-                    if score > best_score1 {
-                        back = DP_BACK_LEFT as u8;
-                        best_score1 = score;
-                    }
-                }
-                if $do_top {
-                    let gap = if unsafe { *pb_next_p.add(k) } == DP_BACK_TOP as u8 {
-                        mat.ext_gap
-                    } else {
-                        gap0
-                    };
-                    let score = unsafe { *ps_next_p.add(k) } + gap as i64;
-                    if score > best_score1 {
-                        back = DP_BACK_TOP as u8;
-                        best_score1 = score;
-                    }
-                }
-                unsafe {
-                    *cs_out_p.add(k) = best_score1;
-                    *cb_out_p.add(k) = back;
-                }
-                left_s = best_score1;
-                left_b = back;
-            }};
-        }
-
-        let mut k = 0usize;
-        let top_true_end = if band_width - 1 > j0 {
-            ((band_width - 1 - j0) as usize).min(n)
-        } else {
-            0
-        };
-        if j0 == 0 {
-            if top_true_end > 0 {
-                let extra = 4 - (max_diag & 3) as i64;
-                dp_cell!(0usize, 0i32, extra, false, true);
-            } else {
-                let extra = 4 - (max_diag & 3) as i64;
-                dp_cell!(0usize, 0i32, extra, false, false);
-            }
-            k = 1;
-        }
-        // `j1` walks monotonically, so split around `max_diag` and avoid an absolute value
-        // in every DP cell when computing upstream's diagonal-distance bonus.
-        let top_left_end = if max_diag >= j0 {
-            top_true_end.min((max_diag - j0 + 1) as usize)
-        } else {
-            0
-        };
-        while k < top_left_end {
-            let j1 = j0 + k as i32;
-            let extra = 4 - ((max_diag - j1) & 3) as i64;
-            dp_cell!(k, j1, extra, true, true);
-            k += 1;
-        }
-        while k < top_true_end {
-            let j1 = j0 + k as i32;
-            let extra = 4 - ((j1 - max_diag) & 3) as i64;
-            dp_cell!(k, j1, extra, true, true);
-            k += 1;
-        }
-        let left_only_left_end = if max_diag >= j0 {
-            n.min((max_diag - j0 + 1) as usize)
-        } else {
-            0
-        };
-        while k < left_only_left_end {
-            let j1 = j0 + k as i32;
-            let extra = 4 - ((max_diag - j1) & 3) as i64;
-            dp_cell!(k, j1, extra, true, false);
-            k += 1;
-        }
-        while k < n {
-            let j1 = j0 + k as i32;
-            let extra = 4 - ((j1 - max_diag) & 3) as i64;
-            dp_cell!(k, j1, extra, true, false);
-            k += 1;
-        }
-    }
-    let mut i;
-    let mut j;
-    if len2 - band_left < len1 {
-        i = len2 - band_left;
-        j = len2;
-    } else if len1 + band_right < len2 {
-        i = len1;
-        j = len1 + band_right;
-    } else {
-        i = len1;
-        j = len2;
-    }
-    let mut j1 = j - i - band_left;
-    let score_read_p = score_mat.as_ptr();
-    let back_read_p = back_mat.as_ptr();
-    let seq1_p = iseq1.as_ptr();
-    let seq2_p = iseq2.as_ptr();
-    let traceback_index = |i: i32, j1: i32| -> usize {
-        debug_assert!(i >= 0 && (i as usize) < rows);
-        debug_assert!(j1 >= 0 && (j1 as usize) < stride);
-        i as usize * stride + j1 as usize
-    };
-    let read_score = |i: i32, j1: i32| -> i64 {
-        // SAFETY: traceback follows back-pointers written inside the allocated DP band.
-        unsafe { *score_read_p.add(traceback_index(i, j1)) }
-    };
-    let read_back = |i: i32, j1: i32| -> u8 {
-        // SAFETY: traceback follows back-pointers written inside the allocated DP band.
-        unsafe { *back_read_p.add(traceback_index(i, j1)) }
-    };
-    // COMPAT: upstream narrows the int64 cell into the `int&` out-parameter. Scores are
-    // scaled by MAX_SEQ, so this genuinely truncates on long alignments; preserved.
-    let best_score1 = read_score(i, j1);
-    *best_score = best_score1 as i32;
-
-    let has_alninfo = alninfo.is_some();
-    let mut back = read_back(i, j1);
-    let mut last = back;
-    let mut count = 0i32;
-    let mut count2 = 0i32;
-    let mut count3 = 0i32;
-    let mut begin1 = 0i32;
-    let mut begin2 = 0i32;
-    let mut end1 = 0i32;
-    let mut end2 = 0i32;
-    let mut gbegin1 = 0i32;
-    let mut gbegin2 = 0i32;
-    let mut gend1 = 0i32;
-    let mut gend2 = 0i32;
-    let mut smin = best_score1;
-    let mut smax = best_score1 - 1;
-    let mut posmin = 0i32;
-    let mut posmax = 0i32;
-    let mut pos = 0i32;
-    let mut dlen = 0i32;
-    let mut dcount = 0i32;
-
-    let mut masked = 0i32;
-    let mut indels = 0i32;
-    let mut max_indels = 0i32;
-    while back != DP_BACK_NONE as u8 {
-        match back as i32 {
-            DP_BACK_TOP => {
-                let bl = ((last != back) & (j != 1) & (j != len2)) as i32;
-                dlen += bl;
-                dcount += bl;
-                let score = read_score(i, j1);
-                if score < smin {
-                    count2 = 0;
-                    smin = score;
-                    posmin = pos - 1;
-                    begin1 = i;
-                    begin2 = j;
-                }
-                i -= 1;
-                j1 += 1;
-            }
-            DP_BACK_LEFT => {
-                let bl = ((last != back) & (i != 1) & (i != len1)) as i32;
-                dlen += bl;
-                dcount += bl;
-                let score = read_score(i, j1);
-                if score < smin {
-                    count2 = 0;
-                    smin = score;
-                    posmin = pos - 1;
-                    begin1 = i;
-                    begin2 = j;
-                }
-                j1 -= 1;
-                j -= 1;
-            }
-            DP_BACK_LEFT_TOP => {
-                if has_alninfo && options.global_identity {
-                    if i == 1 || j == 1 {
-                        gbegin1 = i - 1;
-                        gbegin2 = j - 1;
-                    } else if i == len1 || j == len2 {
-                        gend1 = i - 1;
-                        gend2 = j - 1;
-                    }
-                }
-                let score = read_score(i, j1);
-                i -= 1;
-                j -= 1;
-                debug_assert!(i >= 0 && (i as usize) < iseq1.len());
-                debug_assert!(j >= 0 && (j as usize) < iseq2.len());
-                let (c1, c2) = unsafe { (*seq1_p.add(i as usize), *seq2_p.add(j as usize)) };
-                let is_match = c1 == c2;
-                if score > smax {
-                    count = 0;
-                    smax = score;
-                    posmax = pos;
-                    end1 = i;
-                    end2 = j;
-                }
-                if options.is_est && (c1 > 4 || c2 > 4) {
-                    masked += 1;
-                } else {
-                    dlen += 1;
-                    dcount += !is_match as i32;
-                    count += is_match as i32;
-                    count2 += is_match as i32;
-                    count3 += is_match as i32;
-                }
-                if score < smin {
-                    let mm = !is_match as i32;
-                    count2 = 0;
-                    smin = score;
-                    posmin = pos - mm;
-                    begin1 = i + mm;
-                    begin2 = j + mm;
-                }
-            }
-            _ => cdhit_println!("{}", back),
-        }
-        if options.is_454 {
-            if back == DP_BACK_LEFT_TOP as u8 {
-                if indels > max_indels {
-                    max_indels = indels;
-                }
-                indels = 0;
-            } else if last == DP_BACK_LEFT_TOP as u8 {
-                indels = 1;
-            } else if indels != 0 {
-                indels += 1;
-            }
-        }
-        pos += 1;
-        last = back;
-        back = read_back(i, j1);
-    }
-    if options.is_454 && max_indels > options.max_indel {
-        return FAILED_FUNC;
-    }
-    *iden_no = if options.global_identity {
-        count3
-    } else {
-        count - count2
-    };
-    *alnln = posmin - posmax + 1 - masked;
-    *dist = dcount as f32 / dlen as f32;
-    //dist = - 0.75 * log( 1.0 - dist * 4.0 / 3.0 );
-    let umtail1 = len1 - 1 - end1;
-    let umtail2 = len2 - 1 - end2;
-    let umhead = if begin1 < begin2 { begin1 } else { begin2 };
-    let umtail = if umtail1 < umtail2 { umtail1 } else { umtail2 };
-    let umlen = umhead + umtail;
-    if umlen > options.unmatch_len {
-        return FAILED_FUNC;
-    }
-    if (umlen as f64) > len1 as f64 * options.short_unmatch_per {
-        return FAILED_FUNC;
-    }
-    if (umlen as f64) > len2 as f64 * options.long_unmatch_per {
-        return FAILED_FUNC;
-    }
-    if let Some(info) = alninfo {
-        info[0] = begin1;
-        info[1] = end1;
-        info[2] = begin2;
-        info[3] = end2;
-        info[4] = masked;
-        if options.global_identity {
-            info[0] = gbegin1;
-            info[1] = gend1;
-            info[2] = gbegin2;
-            info[3] = gend2;
-        }
-    }
-
-    OK_FUNC
+    crate::band_align::local_band_align_fast(
+        iseq1,
+        iseq2,
+        len1,
+        len2,
+        mat,
+        best_score,
+        iden_no,
+        alnln,
+        dist,
+        alninfo,
+        band_left,
+        band_center,
+        band_right,
+        buffer,
+        options,
+    )
 }
 // END int local_band_align
 
@@ -2813,9 +2031,13 @@ impl WordTable {
     pub fn new(naa: i32, naan: i32) -> WordTable {
         let mut t = WordTable {
             row_head: Vec::new(),
+            used_words: Vec::new(),
             arena: Vec::new(),
             free: Vec::new(),
             sequences: Vec::new(),
+            rep_len: Vec::new(),
+            rep_cid: Vec::new(),
+            diag_cache: crate::simd_diag::RepDiagCache::default(),
             naa: 0,
             naan: 0,
             is_aa: 1,
@@ -2839,31 +2061,80 @@ impl WordTable {
         self.naan = naan;
         self.row_head.clear();
         self.row_head.resize(naan as usize, NO_BLOCK);
+        self.used_words.clear();
     }
 
     /// `WordTable::Clear`
-    ///
-    /// Upstream sets each row's logical size to 0 without freeing, so the rows keep their
-    /// capacity for the next block; `Vec::clear` has the same effect.
     pub fn clear(&mut self) {
         self.size = 0;
         self.frag_count = 0;
         self.sequences.clear();
-        self.row_head.fill(NO_BLOCK);
+        self.rep_len.clear();
+        self.rep_cid.clear();
+        self.diag_cache.clear();
+        if self.used_words.len() * 4 < self.row_head.len() {
+            for &w in &self.used_words {
+                unsafe { *self.row_head.get_unchecked_mut(w as usize) = NO_BLOCK };
+            }
+        } else {
+            self.row_head.fill(NO_BLOCK);
+        }
+        self.used_words.clear();
         self.arena.clear();
         for list in self.free.iter_mut() {
             list.clear();
         }
     }
 
-    /// Append one entry to word `j`, mirroring `indexCounts[j].Append(ic)`.
+    /// Register representative metadata and pre-encoded SIMD diagonal data.
+    /// For protein (`!is_est`), `diag_test_aapn` is called ~1x per rep on typical datasets,
+    /// so we skip eager 2-mer caching and let `simd_diag_count_aa` encode on demand.
+    #[inline]
+    pub fn push_rep_meta(&mut self, seq_idx: usize, seq: &Sequence, is_est: bool, cluster_thd: f64, _naa1: i32) {
+        self.sequences.push(seq_idx);
+        self.rep_len.push(seq.size);
+        self.rep_cid.push(seq.cluster_id);
+        if is_est {
+            self.diag_cache
+                .push_est(&seq.data[..seq.size as usize], cluster_thd >= 0.85);
+        }
+    }
+
+    /// Register extra fragment slots (protein `-F` mode only).
+    #[inline]
+    pub fn push_rep_frag_pad(&mut self, seq_idx: usize, seq: &Sequence) {
+        self.sequences.push(seq_idx);
+        self.rep_len.push(seq.size);
+        self.rep_cid.push(seq.cluster_id);
+    }
+
+    /// Append one entry to word `j`, with inline single-entry tagging in `row_head`.
     #[inline]
     fn push_entry(&mut self, j: usize, ic: IndexCount) {
         let off = self.row_head[j];
         if off == NO_BLOCK {
+            self.used_words.push(j as u32);
+            if ic.index >= 0
+                && (ic.index as u32) <= INLINE_MAX_IDX
+                && ic.count >= 1
+                && ic.count <= INLINE_MAX_CNT
+            {
+                self.row_head[j] = INLINE_TAG | ((ic.count as u32) << 24) | (ic.index as u32);
+                return;
+            }
             let o = self.alloc_block(0) as usize;
             self.arena[o].count = 1;
             self.arena[o + 1] = ic;
+            self.row_head[j] = o as u32;
+            return;
+        }
+        if off & INLINE_TAG != 0 {
+            let idx0 = (off & 0x00FF_FFFF) as i32;
+            let cnt0 = ((off >> 24) & 0x7F) as i32;
+            let o = self.alloc_block(0) as usize;
+            self.arena[o].count = 2;
+            self.arena[o + 1] = IndexCount::new(idx0, cnt0);
+            self.arena[o + 2] = ic;
             self.row_head[j] = o as u32;
             return;
         }
@@ -2897,9 +2168,7 @@ impl WordTable {
             return off;
         }
         let cap = word_block_cap(k);
-        if self.arena.len() + 1 + cap as usize >= NO_BLOCK as usize {
-            // Offsets are 32-bit; this needs a word table well past 30 GB, which `-M`
-            // normally rules out, but say so rather than wrapping.
+        if self.arena.len() + 1 + cap as usize >= INLINE_TAG as usize {
             bomb_error("word table too large, please lower -M");
         }
         let off = self.arena.len() as u32;
@@ -2908,10 +2177,6 @@ impl WordTable {
             .resize(off as usize + 1 + cap as usize, IndexCount::default());
         off
     }
-
-    // COMPAT: the `AddWordCounts(NVector<IndexCount>&, Sequence*, bool)` and
-    // `AddWordCountsFrag(NVector<IndexCount>&, int, int, int)` overloads have no callers
-    // upstream (the latter is a stub that returns 0). Not reproduced.
 
     /// `WordTable::AddWordCounts(int, Vector<int>&, Vector<INTs>&, int, bool)`
     pub fn add_word_counts(
@@ -2927,7 +2192,7 @@ impl WordTable {
             if k != 0 {
                 let j = word_encodes[i];
                 if skip_n && j < 0 {
-                    continue; // for those has 'N'
+                    continue;
                 }
                 self.push_entry(j as usize, IndexCount::new(idx, k as i32));
                 self.size += 1;
@@ -2936,10 +2201,94 @@ impl WordTable {
         OK_FUNC
     }
 
+    /// Add compacted unique `(word, count)` entries directly.
+    #[inline]
+    pub fn add_word_counts_dense(&mut self, words: &[i32], counts: &[u32], idx: i32) {
+        debug_assert_eq!(words.len(), counts.len());
+        for (&w, &c) in words.iter().zip(counts.iter()) {
+            self.push_entry(w as usize, IndexCount::new(idx, c as i32));
+            self.size += 1;
+        }
+    }
+
+    /// Add compacted unique `(word, count)` entries whose starting position in the sorted
+    /// k-mer array (offset by `skip` leading `-1`s) is `< aan_no`, matching upstream's
+    /// `AddWordCounts(aan_no, buffer.word_encodes, buffer.word_encodes_no, ...)` even when
+    /// `buffer` holds a previous longer sequence's k-mers after an early `len < min_red` return.
+    #[inline]
+    pub fn add_word_counts_dense_prefix(
+        &mut self,
+        words: &[i32],
+        counts: &[u32],
+        skip: i32,
+        aan_no: i32,
+        idx: i32,
+    ) {
+        debug_assert_eq!(words.len(), counts.len());
+        let mut pos = skip.max(0) as usize;
+        let limit = aan_no.max(0) as usize;
+        for (&w, &c) in words.iter().zip(counts.iter()) {
+            if pos >= limit {
+                break;
+            }
+            self.push_entry(w as usize, IndexCount::new(idx, c as i32));
+            self.size += 1;
+            pos += c as usize;
+        }
+    }
+
+    /// Add entries directly from a packed `SeqWordCache` slice.
+    #[inline]
+    pub fn add_word_counts_packed(&mut self, packed: &[u32], cnt_bits: u32, idx: i32) {
+        let cnt_mask = (1u32 << cnt_bits) - 1;
+        let mut p = 0usize;
+        let plen = packed.len();
+        while p < plen {
+            let v = unsafe { *packed.get_unchecked(p) };
+            p += 1;
+            let w = (v >> cnt_bits) as usize;
+            let mut c = v & cnt_mask;
+            if c == 0 {
+                c = unsafe { *packed.get_unchecked(p) };
+                p += 1;
+            }
+            self.push_entry(w, IndexCount::new(idx, c as i32));
+            self.size += 1;
+        }
+    }
+
+    /// Prefix-limited variant of `add_word_counts_packed` for stale-buffer compatibility on
+    /// `len < min_red` early returns.
+    #[inline]
+    pub fn add_word_counts_packed_prefix(
+        &mut self,
+        packed: &[u32],
+        cnt_bits: u32,
+        skip: i32,
+        aan_no: i32,
+        idx: i32,
+    ) {
+        let cnt_mask = (1u32 << cnt_bits) - 1;
+        let mut pos = skip.max(0) as usize;
+        let limit = aan_no.max(0) as usize;
+        let mut p = 0usize;
+        let plen = packed.len();
+        while p < plen && pos < limit {
+            let v = unsafe { *packed.get_unchecked(p) };
+            p += 1;
+            let w = (v >> cnt_bits) as usize;
+            let mut c = v & cnt_mask;
+            if c == 0 {
+                c = unsafe { *packed.get_unchecked(p) };
+                p += 1;
+            }
+            self.push_entry(w, IndexCount::new(idx, c as i32));
+            self.size += 1;
+            pos += c as usize;
+        }
+    }
+
     /// `WordTable::AddWordCountsFrag(int, Vector<int>&, Vector<INTs>&, int, int)`
-    ///
-    /// Takes `word_encodes` by value-like mutable reference because it sorts each fragment
-    /// of the array in place, exactly as upstream does.
     pub fn add_word_counts_frag(
         &mut self,
         aan_no: i32,
@@ -2954,7 +2303,6 @@ impl WordTable {
             } else {
                 aan_no - 1
             };
-            //quick_sort(&word_encodes[0], i*frag_size, k);
             word_encodes[(i * frag_size) as usize..(k + 1) as usize].sort_unstable();
         }
         let mut j = aan_no - 1;
@@ -2965,7 +2313,6 @@ impl WordTable {
             }
             j -= 1;
         }
-        // END check_word_encodes
 
         let mut i = 0;
         while i < aan_no {
@@ -2975,7 +2322,6 @@ impl WordTable {
                 aan_no - i
             };
             let fra = i / frag_size;
-            //AddWordCounts(k, word_encodes+i, word_encodes_no+i, NR90f_no+fra);
             for i1 in i..i + k {
                 let k1 = word_encodes_no[i1 as usize];
                 if k1 != 0 {
@@ -2995,14 +2341,19 @@ impl WordTable {
     }
 
     /// Walk the entries of word `j` in insertion order.
-    fn row_iter(&self, j: usize) -> impl Iterator<Item = IndexCount> + '_ {
+    fn row_entries(&self, j: usize) -> Vec<IndexCount> {
         let off = self.row_head[j];
-        let (start, len) = if off == NO_BLOCK {
-            (0usize, 0usize)
+        if off == NO_BLOCK {
+            Vec::new()
+        } else if off & INLINE_TAG != 0 {
+            let idx = (off & 0x00FF_FFFF) as i32;
+            let cnt = ((off >> 24) & 0x7F) as i32;
+            vec![IndexCount::new(idx, cnt)]
         } else {
-            (off as usize + 1, self.arena[off as usize].count as usize)
-        };
-        self.arena[start..start + len].iter().copied()
+            let start = off as usize + 1;
+            let len = self.arena[off as usize].count as usize;
+            self.arena[start..start + len].to_vec()
+        }
     }
 
     /// `WordTable::PrintAll`
@@ -3011,13 +2362,13 @@ impl WordTable {
         let mut total_words: i64 = 0;
         let mut k = 0;
         for i in 0..self.naan as usize {
-            let size: usize = self.row_iter(i).count();
-            if size == 0 {
+            let entries = self.row_entries(i);
+            if entries.is_empty() {
                 continue;
             }
             cols += 1;
-            cdhit_print!("{}\t{}\tsize:{}\t", k, i, size);
-            for ic in self.row_iter(i) {
+            cdhit_print!("{}\t{}\tsize:{}\t", k, i, entries.len());
+            for ic in entries {
                 cdhit_print!("{},{} ", ic.index, ic.count);
                 total_words += ic.count as i64;
             }
@@ -3028,11 +2379,7 @@ impl WordTable {
         cdhit_println!("total cols: {} total words: {}", cols, total_words);
     }
 
-    /// `WordTable::CountWords`
-    ///
-    /// Accumulates, for every representative in the table, how many words it shares with
-    /// the query. `look_counts` collects one entry per representative that was hit;
-    /// `index_mapping[rep]` is that entry's 1-based position, or 0 when unseen.
+    /// `WordTable::CountWords` (used for `-F` fragment mode and general compatibility).
     pub fn count_words(
         &self,
         aan_no: i32,
@@ -3048,103 +2395,70 @@ impl WordTable {
         }
         look_counts.size = 0;
 
-        // Hoist the two hot buffers out of their owners: the inner loop runs once per
-        // (query word, representative) pair and is the single hottest loop in the program,
-        // so re-loading `look_counts.items`' pointer through the struct on every hit is
-        // worth avoiding.
         let items = &mut look_counts.items[..];
         let items_p = items.as_mut_ptr();
         let index_mapping_p = index_mapping.as_mut_ptr();
         let row_head_p = self.row_head.as_ptr();
         let arena_p = self.arena.as_ptr();
-        let row_head_len = self.row_head.len();
-        let arena_len = self.arena.len();
-        let index_mapping_len = index_mapping.len();
-        let items_len = items.len();
-        let mut size = look_counts.size;
+        let mut size = 0usize;
 
         let we = word_encodes;
         let wen = word_encodes_no;
         let mut j0 = 0usize;
         if est {
-            // COMPAT: upstream scans `while( *we < 0 ) j0++, we++` with no bound. For an
-            // all-N sequence every word in [0, aan_no) is -1, so it runs off into stale
-            // entries left by an earlier call; wherever it stops is at or past `aan_no`,
-            // and the loop below then does nothing. Bounding the scan by the buffer length
-            // reaches the same state without the overread.
             while j0 < we.len() && we[j0] < 0 {
-                j0 += 1; // if met short word has 'N'
+                j0 += 1;
             }
         }
-        // Probing one word is a two-deep dependent random load: `row_head[word]` misses,
-        // then `arena[off]` misses on the address that first load produced. Serialised,
-        // that is two DRAM round-trips per word, and this loop owns ~92% of the program's
-        // LLC misses.
-        //
-        // It can be pipelined instead: `word_encodes` is complete and sorted *before* the
-        // loop starts, so the entire address stream is known up front -- the one thing a
-        // pointer chase normally denies you. Two stages, both pure hints:
-        //   * `PF_HEAD` words ahead, pull the `row_head` cell into L1;
-        //   * `PF_ARENA` words ahead, read that (by now resident) cell and prefetch the
-        //     arena block it points at.
-        // Measured on a 38 MB nucleotide input: LLC load misses 4.6x lower, 1.4x faster.
-        // The distances are not delicate -- 12/3, 12/6, 24/3 and 24/6 all land within 3%.
         const PF_HEAD: usize = 24;
         const PF_ARENA: usize = 6;
         let end = (aan_no as usize).min(we.len()).min(wen.len());
         let aan_no_i32 = aan_no;
         let min_i32 = min;
+
+        macro_rules! accum_ic {
+            ($ic:expr, $j1:expr, $rest:expr) => {{
+                let ic = $ic;
+                let c = if ic.count < $j1 { ic.count } else { $j1 };
+                let idm = unsafe { index_mapping_p.add(ic.index as usize) };
+                if unsafe { *idm } == 0 {
+                    if $rest >= min_i32 {
+                        unsafe { *items_p.add(size) = IndexCount::new(ic.index, c) };
+                        size += 1;
+                        unsafe { *idm = size as u32 };
+                    }
+                } else {
+                    unsafe { (*items_p.add((*idm - 1) as usize)).count += c };
+                }
+            }};
+        }
+
         macro_rules! count_word {
             ($k:expr) => {{
                 let k = $k;
-                // SAFETY: `k < end <= we.len().min(wen.len())`.
                 let j = unsafe { *we.get_unchecked(k) };
                 let n = unsafe { *wen.get_unchecked(k) };
-
                 if n != 0 {
                     let j1 = n as i32;
                     let rest = aan_no_i32 - k as i32 + 1;
-                    debug_assert!(j >= 0);
-                    let word = j as usize;
-                    debug_assert!(word < row_head_len);
-                    // SAFETY: word encodes are generated against this table's alphabet,
-                    // and the debug assertion above documents the invariant that used to
-                    // be checked by slice indexing here.
-                    let off = unsafe { *row_head_p.add(word) };
+                    let off = unsafe { *row_head_p.add(j as usize) };
                     if off != NO_BLOCK {
-                        let base = off as usize;
-                        debug_assert!(base < arena_len);
-                        // SAFETY: non-empty row heads always point at an arena block header.
-                        let row_len = unsafe { (*arena_p.add(base)).count as usize };
-                        debug_assert!(base + 1 + row_len <= arena_len);
-                        // SAFETY: the block header's count is maintained by `push_entry`,
-                        // and entries live contiguously immediately after the header.
-                        let mut ic_p = unsafe { arena_p.add(base + 1) };
-                        let ic_end = unsafe { ic_p.add(row_len) };
-                        while ic_p < ic_end {
-                            let ic = unsafe { *ic_p };
-                            let c = if ic.count < j1 { ic.count } else { j1 };
-                            debug_assert!((ic.index as usize) < index_mapping_len);
-                            debug_assert!(size + 1 < items_len);
-                            // SAFETY: `ic.index` is a representative's position in
-                            // `table.sequences`, which never exceeds `max_sequences`;
-                            // `index_mapping` and `look_counts` are both sized `frag + 2`
-                            // for that same bound in `WorkingBuffer::set`. `size` counts
-                            // distinct representatives seen so far, so it too stays below
-                            // that bound, and `*idm - 1` is an index this loop wrote itself.
-                            let idm = unsafe { index_mapping_p.add(ic.index as usize) };
-                            if unsafe { *idm } == 0 {
-                                if rest < min_i32 {
-                                    ic_p = unsafe { ic_p.add(1) };
-                                    continue;
-                                }
-                                unsafe { *items_p.add(size) = IndexCount::new(ic.index, c) };
-                                size += 1;
-                                unsafe { *idm = size as u32 };
-                            } else {
-                                unsafe { (*items_p.add((*idm - 1) as usize)).count += c };
+                        if off & INLINE_TAG != 0 {
+                            let ic = IndexCount::new(
+                                (off & 0x00FF_FFFF) as i32,
+                                ((off >> 24) & 0x7F) as i32,
+                            );
+                            accum_ic!(ic, j1, rest);
+                        } else {
+                            let base = off as usize;
+                            let row_len = unsafe { (*arena_p.add(base)).count as usize };
+                            let mut ic_p = unsafe { arena_p.add(base + 1) };
+                            let ic_end = unsafe { ic_p.add(row_len) };
+                            while ic_p < ic_end {
+                                let ic = unsafe { *ic_p };
+                                accum_ic!(ic, j1, rest);
+                                ic_p = unsafe { ic_p.add(1) };
                             }
-                            ic_p = unsafe { ic_p.add(1) };
                         }
                     }
                 }
@@ -3161,7 +2475,7 @@ impl WordTable {
             let w = unsafe { *we.get_unchecked(k + PF_ARENA) };
             if w >= 0 {
                 let o = self.row_head[w as usize];
-                if o != NO_BLOCK {
+                if o & INLINE_TAG == 0 {
                     prefetch(&self.arena[o as usize]);
                 }
             }
@@ -3173,7 +2487,7 @@ impl WordTable {
             let w = unsafe { *we.get_unchecked(k + PF_ARENA) };
             if w >= 0 {
                 let o = self.row_head[w as usize];
-                if o != NO_BLOCK {
+                if o & INLINE_TAG == 0 {
                     prefetch(&self.arena[o as usize]);
                 }
             }
@@ -3189,14 +2503,714 @@ impl WordTable {
         OK_FUNC
     }
 
-    /// Fast `CountWords` variant for the non-fragment protein path.
-    ///
-    /// When `frag_size == 0`, callers only need `look_counts` as a candidate list and
-    /// `index_mapping[rep]` as a marker to clear; they never need the 1-based
-    /// `index_mapping -> look_counts` indirection used by fragment windowing. Accumulate
-    /// counts directly in `index_mapping[rep]`, then materialise only candidates that
-    /// reached `min`. That removes the hottest dependent random write in `count_words` and
-    /// avoids sending impossible candidates to the alignment filter.
+    /// Direct non-fragment word counter over dense compacted `(words, counts)` with:
+    /// - inline single-entry `row_head` handling (zero arena load);
+    /// - `[lo_rep, hi_rep)` representative range filtering (skips length-rejected & higher-CID reps);
+    /// - `u16` count table when `total_valid_words < 65535` (halves L2/L3 cache footprint).
+    pub fn count_words_direct_dense(
+        &self,
+        words: &[i32],
+        counts: &[u32],
+        total_valid_words: i32,
+        lo_rep: i32,
+        hi_rep: i32,
+        look_counts: &mut LookCounts,
+        direct_counts: &mut [u16],
+        index_mapping: &mut [u32],
+        min: i32,
+    ) -> i32 {
+        debug_assert_eq!(words.len(), counts.len());
+        if lo_rep >= hi_rep || words.is_empty() {
+            look_counts.size = 0;
+            look_counts.items[0].count = 0;
+            return OK_FUNC;
+        }
+        if total_valid_words < 65535 && direct_counts.len() >= hi_rep as usize {
+            self.count_words_direct_dense_u16(
+                words,
+                counts,
+                total_valid_words,
+                lo_rep,
+                hi_rep,
+                look_counts,
+                direct_counts,
+                min,
+            )
+        } else {
+            self.count_words_direct_dense_u32(
+                words,
+                counts,
+                total_valid_words,
+                lo_rep,
+                hi_rep,
+                look_counts,
+                index_mapping,
+                min,
+            )
+        }
+    }
+
+    #[inline]
+    fn count_words_direct_dense_u16(
+        &self,
+        words: &[i32],
+        counts: &[u32],
+        total_valid_words: i32,
+        lo_rep: i32,
+        hi_rep: i32,
+        look_counts: &mut LookCounts,
+        direct_counts: &mut [u16],
+        min: i32,
+    ) -> i32 {
+        let items_p = look_counts.items.as_mut_ptr();
+        let cnt_p = direct_counts.as_mut_ptr();
+        let row_head_p = self.row_head.as_ptr();
+        let arena_p = self.arena.as_ptr();
+        let mut size = 0usize;
+        let end = words.len();
+        let min_i32 = min;
+        let mut rem_words = total_valid_words;
+        const PF_HEAD: usize = 24;
+        const PF_ARENA: usize = 6;
+
+        macro_rules! touch_rep {
+            ($idx:expr, $c:expr, $rem:expr) => {{
+                let idx = $idx;
+                let cp = unsafe { cnt_p.add(idx as usize) };
+                let old = unsafe { *cp };
+                if old == 0 {
+                    if $rem >= min_i32 {
+                        unsafe { *items_p.add(size) = IndexCount::new(idx, 0) };
+                        size += 1;
+                        unsafe { *cp = $c as u16 };
+                    }
+                } else {
+                    unsafe { *cp = old + ($c as u16) };
+                }
+            }};
+        }
+
+        macro_rules! step_word {
+            ($k:expr) => {{
+                let k = $k;
+                let j = unsafe { *words.get_unchecked(k) } as usize;
+                let j1 = unsafe { *counts.get_unchecked(k) } as i32;
+                let rem = rem_words;
+                rem_words -= j1;
+                let off = unsafe { *row_head_p.add(j) };
+                if off != NO_BLOCK {
+                    if off & INLINE_TAG != 0 {
+                        let idx = (off & 0x00FF_FFFF) as i32;
+                        if idx >= lo_rep && idx < hi_rep {
+                            let ic_cnt = ((off >> 24) & 0x7F) as i32;
+                            let c = if ic_cnt < j1 { ic_cnt } else { j1 };
+                            touch_rep!(idx, c, rem);
+                        }
+                    } else {
+                        let base = off as usize;
+                        let row_len = unsafe { (*arena_p.add(base)).count as usize };
+                        let mut ic_p = unsafe { arena_p.add(base + 1) };
+                        let ic_end = unsafe { ic_p.add(row_len) };
+                        let first_idx = unsafe { (*ic_p).index };
+                        let last_idx = unsafe { (*ic_end.sub(1)).index };
+                        if last_idx >= lo_rep && first_idx < hi_rep {
+                            if first_idx < lo_rep {
+                                if row_len > 16 {
+                                    let slice = unsafe {
+                                        core::slice::from_raw_parts(ic_p, row_len)
+                                    };
+                                    let skip = slice.partition_point(|x| x.index < lo_rep);
+                                    ic_p = unsafe { ic_p.add(skip) };
+                                } else {
+                                    while ic_p < ic_end && unsafe { (*ic_p).index } < lo_rep {
+                                        ic_p = unsafe { ic_p.add(1) };
+                                    }
+                                }
+                            }
+                            while ic_p < ic_end {
+                                let ic = unsafe { *ic_p };
+                                if ic.index >= hi_rep {
+                                    break;
+                                }
+                                let c = if ic.count < j1 { ic.count } else { j1 };
+                                touch_rep!(ic.index, c, rem);
+                                ic_p = unsafe { ic_p.add(1) };
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        let mut k = 0usize;
+        let head_pf_end = end.saturating_sub(PF_HEAD);
+        while k < head_pf_end {
+            let wh = unsafe { *words.get_unchecked(k + PF_HEAD) } as usize;
+            prefetch(unsafe { &*row_head_p.add(wh) });
+            let wa = unsafe { *words.get_unchecked(k + PF_ARENA) } as usize;
+            let o = unsafe { *row_head_p.add(wa) };
+            if o & INLINE_TAG == 0 {
+                prefetch(unsafe { &*arena_p.add(o as usize) });
+            }
+            step_word!(k);
+            k += 1;
+        }
+        let arena_pf_end = end.saturating_sub(PF_ARENA);
+        while k < arena_pf_end {
+            let wa = unsafe { *words.get_unchecked(k + PF_ARENA) } as usize;
+            let o = unsafe { *row_head_p.add(wa) };
+            if o & INLINE_TAG == 0 {
+                prefetch(unsafe { &*arena_p.add(o as usize) });
+            }
+            step_word!(k);
+            k += 1;
+        }
+        while k < end {
+            step_word!(k);
+            k += 1;
+        }
+
+        // Materialise only qualifying candidates AND clear `direct_counts` immediately!
+        let mut kept = 0usize;
+        for j in 0..size {
+            let index = unsafe { (*items_p.add(j)).index };
+            let cp = unsafe { cnt_p.add(index as usize) };
+            let count = unsafe { *cp } as i32;
+            unsafe { *cp = 0 };
+            if count >= min_i32 {
+                unsafe { *items_p.add(kept) = IndexCount::new(index, count) };
+                kept += 1;
+            }
+        }
+        look_counts.size = kept;
+        look_counts.items[kept].count = 0;
+        OK_FUNC
+    }
+
+    #[inline]
+    fn count_words_direct_dense_u32(
+        &self,
+        words: &[i32],
+        counts: &[u32],
+        total_valid_words: i32,
+        lo_rep: i32,
+        hi_rep: i32,
+        look_counts: &mut LookCounts,
+        index_mapping: &mut [u32],
+        min: i32,
+    ) -> i32 {
+        let items_p = look_counts.items.as_mut_ptr();
+        let cnt_p = index_mapping.as_mut_ptr();
+        let row_head_p = self.row_head.as_ptr();
+        let arena_p = self.arena.as_ptr();
+        let mut size = 0usize;
+        let end = words.len();
+        let min_i32 = min;
+        let mut rem_words = total_valid_words;
+        const PF_HEAD: usize = 24;
+        const PF_ARENA: usize = 6;
+
+        macro_rules! touch_rep {
+            ($idx:expr, $c:expr, $rem:expr) => {{
+                let idx = $idx;
+                let cp = unsafe { cnt_p.add(idx as usize) };
+                let old = unsafe { *cp };
+                if old == 0 {
+                    if $rem >= min_i32 {
+                        unsafe { *items_p.add(size) = IndexCount::new(idx, 0) };
+                        size += 1;
+                        unsafe { *cp = $c as u32 };
+                    }
+                } else {
+                    unsafe { *cp = old + ($c as u32) };
+                }
+            }};
+        }
+
+        macro_rules! step_word {
+            ($k:expr) => {{
+                let k = $k;
+                let j = unsafe { *words.get_unchecked(k) } as usize;
+                let j1 = unsafe { *counts.get_unchecked(k) } as i32;
+                let rem = rem_words;
+                rem_words -= j1;
+                let off = unsafe { *row_head_p.add(j) };
+                if off != NO_BLOCK {
+                    if off & INLINE_TAG != 0 {
+                        let idx = (off & 0x00FF_FFFF) as i32;
+                        if idx >= lo_rep && idx < hi_rep {
+                            let ic_cnt = ((off >> 24) & 0x7F) as i32;
+                            let c = if ic_cnt < j1 { ic_cnt } else { j1 };
+                            touch_rep!(idx, c, rem);
+                        }
+                    } else {
+                        let base = off as usize;
+                        let row_len = unsafe { (*arena_p.add(base)).count as usize };
+                        let mut ic_p = unsafe { arena_p.add(base + 1) };
+                        let ic_end = unsafe { ic_p.add(row_len) };
+                        let first_idx = unsafe { (*ic_p).index };
+                        let last_idx = unsafe { (*ic_end.sub(1)).index };
+                        if last_idx >= lo_rep && first_idx < hi_rep {
+                            if first_idx < lo_rep {
+                                if row_len > 16 {
+                                    let slice = unsafe {
+                                        core::slice::from_raw_parts(ic_p, row_len)
+                                    };
+                                    let skip = slice.partition_point(|x| x.index < lo_rep);
+                                    ic_p = unsafe { ic_p.add(skip) };
+                                } else {
+                                    while ic_p < ic_end && unsafe { (*ic_p).index } < lo_rep {
+                                        ic_p = unsafe { ic_p.add(1) };
+                                    }
+                                }
+                            }
+                            while ic_p < ic_end {
+                                let ic = unsafe { *ic_p };
+                                if ic.index >= hi_rep {
+                                    break;
+                                }
+                                let c = if ic.count < j1 { ic.count } else { j1 };
+                                touch_rep!(ic.index, c, rem);
+                                ic_p = unsafe { ic_p.add(1) };
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        let mut k = 0usize;
+        let head_pf_end = end.saturating_sub(PF_HEAD);
+        while k < head_pf_end {
+            let wh = unsafe { *words.get_unchecked(k + PF_HEAD) } as usize;
+            prefetch(unsafe { &*row_head_p.add(wh) });
+            let wa = unsafe { *words.get_unchecked(k + PF_ARENA) } as usize;
+            let o = unsafe { *row_head_p.add(wa) };
+            if o & INLINE_TAG == 0 {
+                prefetch(unsafe { &*arena_p.add(o as usize) });
+            }
+            step_word!(k);
+            k += 1;
+        }
+        let arena_pf_end = end.saturating_sub(PF_ARENA);
+        while k < arena_pf_end {
+            let wa = unsafe { *words.get_unchecked(k + PF_ARENA) } as usize;
+            let o = unsafe { *row_head_p.add(wa) };
+            if o & INLINE_TAG == 0 {
+                prefetch(unsafe { &*arena_p.add(o as usize) });
+            }
+            step_word!(k);
+            k += 1;
+        }
+        while k < end {
+            step_word!(k);
+            k += 1;
+        }
+
+        let mut kept = 0usize;
+        for j in 0..size {
+            let index = unsafe { (*items_p.add(j)).index };
+            let cp = unsafe { cnt_p.add(index as usize) };
+            let count = unsafe { *cp } as i32;
+            unsafe { *cp = 0 };
+            if count >= min_i32 {
+                unsafe { *items_p.add(kept) = IndexCount::new(index, count) };
+                kept += 1;
+            }
+        }
+        look_counts.size = kept;
+        look_counts.items[kept].count = 0;
+        OK_FUNC
+    }
+
+    /// Direct non-fragment word counter over a `SeqWordCache` packed slice (no escape words).
+    /// When `REVCOMP` is true, applies `revcomp_kmer(word, revcomp_naa)` on the fly with zero copies.
+    pub fn count_words_direct_packed(
+        &self,
+        packed: &[u32],
+        cnt_bits: u32,
+        revcomp_naa: u32,
+        total_valid_words: i32,
+        lo_rep: i32,
+        hi_rep: i32,
+        look_counts: &mut LookCounts,
+        direct_counts: &mut [u16],
+        index_mapping: &mut [u32],
+        min: i32,
+    ) -> i32 {
+        if lo_rep >= hi_rep || packed.is_empty() {
+            look_counts.size = 0;
+            look_counts.items[0].count = 0;
+            return OK_FUNC;
+        }
+        let use_u16 = total_valid_words < 65535 && direct_counts.len() >= hi_rep as usize;
+        match (revcomp_naa != 0, use_u16) {
+            (false, true) => self.count_words_packed_u16::<false>(
+                packed,
+                cnt_bits,
+                0,
+                total_valid_words,
+                lo_rep,
+                hi_rep,
+                look_counts,
+                direct_counts,
+                min,
+            ),
+            (true, true) => self.count_words_packed_u16::<true>(
+                packed,
+                cnt_bits,
+                revcomp_naa,
+                total_valid_words,
+                lo_rep,
+                hi_rep,
+                look_counts,
+                direct_counts,
+                min,
+            ),
+            (false, false) => self.count_words_packed_u32::<false>(
+                packed,
+                cnt_bits,
+                0,
+                total_valid_words,
+                lo_rep,
+                hi_rep,
+                look_counts,
+                index_mapping,
+                min,
+            ),
+            (true, false) => self.count_words_packed_u32::<true>(
+                packed,
+                cnt_bits,
+                revcomp_naa,
+                total_valid_words,
+                lo_rep,
+                hi_rep,
+                look_counts,
+                index_mapping,
+                min,
+            ),
+        }
+    }
+
+    #[inline]
+    fn count_words_packed_u16<const REVCOMP: bool>(
+        &self,
+        packed: &[u32],
+        cnt_bits: u32,
+        revcomp_naa: u32,
+        total_valid_words: i32,
+        lo_rep: i32,
+        hi_rep: i32,
+        look_counts: &mut LookCounts,
+        direct_counts: &mut [u16],
+        min: i32,
+    ) -> i32 {
+        let items_p = look_counts.items.as_mut_ptr();
+        let cnt_p = direct_counts.as_mut_ptr();
+        let row_head_p = self.row_head.as_ptr();
+        let arena_p = self.arena.as_ptr();
+        let mut size = 0usize;
+        let end = packed.len();
+        let cnt_mask = (1u32 << cnt_bits) - 1;
+        let min_i32 = min;
+        let mut rem_words = total_valid_words;
+        const PF_HEAD: usize = 24;
+        const PF_ARENA: usize = 6;
+
+        #[inline(always)]
+        fn get_word<const RC: bool>(v: u32, cnt_bits: u32, naa: u32) -> usize {
+            let w = v >> cnt_bits;
+            if RC {
+                revcomp_kmer(w, naa) as usize
+            } else {
+                w as usize
+            }
+        }
+
+        macro_rules! touch_rep {
+            ($idx:expr, $c:expr, $rem:expr) => {{
+                let idx = $idx;
+                let cp = unsafe { cnt_p.add(idx as usize) };
+                let old = unsafe { *cp };
+                if old == 0 {
+                    if $rem >= min_i32 {
+                        unsafe { *items_p.add(size) = IndexCount::new(idx, 0) };
+                        size += 1;
+                        unsafe { *cp = $c as u16 };
+                    }
+                } else {
+                    unsafe { *cp = old + ($c as u16) };
+                }
+            }};
+        }
+
+        macro_rules! step_word {
+            ($k:expr) => {{
+                let v = unsafe { *packed.get_unchecked($k) };
+                let j = get_word::<REVCOMP>(v, cnt_bits, revcomp_naa);
+                let j1 = (v & cnt_mask) as i32;
+                let rem = rem_words;
+                rem_words -= j1;
+                let off = unsafe { *row_head_p.add(j) };
+                if off != NO_BLOCK {
+                    if off & INLINE_TAG != 0 {
+                        let idx = (off & 0x00FF_FFFF) as i32;
+                        if idx >= lo_rep && idx < hi_rep {
+                            let ic_cnt = ((off >> 24) & 0x7F) as i32;
+                            let c = if ic_cnt < j1 { ic_cnt } else { j1 };
+                            touch_rep!(idx, c, rem);
+                        }
+                    } else {
+                        let base = off as usize;
+                        let row_len = unsafe { (*arena_p.add(base)).count as usize };
+                        let mut ic_p = unsafe { arena_p.add(base + 1) };
+                        let ic_end = unsafe { ic_p.add(row_len) };
+                        let first_idx = unsafe { (*ic_p).index };
+                        let last_idx = unsafe { (*ic_end.sub(1)).index };
+                        if last_idx >= lo_rep && first_idx < hi_rep {
+                            if first_idx < lo_rep {
+                                if row_len > 16 {
+                                    let slice =
+                                        unsafe { core::slice::from_raw_parts(ic_p, row_len) };
+                                    let skip = slice.partition_point(|x| x.index < lo_rep);
+                                    ic_p = unsafe { ic_p.add(skip) };
+                                } else {
+                                    while ic_p < ic_end && unsafe { (*ic_p).index } < lo_rep {
+                                        ic_p = unsafe { ic_p.add(1) };
+                                    }
+                                }
+                            }
+                            while ic_p < ic_end {
+                                let ic = unsafe { *ic_p };
+                                if ic.index >= hi_rep {
+                                    break;
+                                }
+                                let c = if ic.count < j1 { ic.count } else { j1 };
+                                touch_rep!(ic.index, c, rem);
+                                ic_p = unsafe { ic_p.add(1) };
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        let mut k = 0usize;
+        let head_pf_end = end.saturating_sub(PF_HEAD);
+        while k < head_pf_end {
+            let wh = get_word::<REVCOMP>(
+                unsafe { *packed.get_unchecked(k + PF_HEAD) },
+                cnt_bits,
+                revcomp_naa,
+            );
+            prefetch(unsafe { &*row_head_p.add(wh) });
+            let wa = get_word::<REVCOMP>(
+                unsafe { *packed.get_unchecked(k + PF_ARENA) },
+                cnt_bits,
+                revcomp_naa,
+            );
+            let o = unsafe { *row_head_p.add(wa) };
+            if o & INLINE_TAG == 0 {
+                prefetch(unsafe { &*arena_p.add(o as usize) });
+            }
+            step_word!(k);
+            k += 1;
+        }
+        let arena_pf_end = end.saturating_sub(PF_ARENA);
+        while k < arena_pf_end {
+            let wa = get_word::<REVCOMP>(
+                unsafe { *packed.get_unchecked(k + PF_ARENA) },
+                cnt_bits,
+                revcomp_naa,
+            );
+            let o = unsafe { *row_head_p.add(wa) };
+            if o & INLINE_TAG == 0 {
+                prefetch(unsafe { &*arena_p.add(o as usize) });
+            }
+            step_word!(k);
+            k += 1;
+        }
+        while k < end {
+            step_word!(k);
+            k += 1;
+        }
+
+        let mut kept = 0usize;
+        for j in 0..size {
+            let index = unsafe { (*items_p.add(j)).index };
+            let cp = unsafe { cnt_p.add(index as usize) };
+            let count = unsafe { *cp } as i32;
+            unsafe { *cp = 0 };
+            if count >= min_i32 {
+                unsafe { *items_p.add(kept) = IndexCount::new(index, count) };
+                kept += 1;
+            }
+        }
+        look_counts.size = kept;
+        look_counts.items[kept].count = 0;
+        OK_FUNC
+    }
+
+    #[inline]
+    fn count_words_packed_u32<const REVCOMP: bool>(
+        &self,
+        packed: &[u32],
+        cnt_bits: u32,
+        revcomp_naa: u32,
+        total_valid_words: i32,
+        lo_rep: i32,
+        hi_rep: i32,
+        look_counts: &mut LookCounts,
+        index_mapping: &mut [u32],
+        min: i32,
+    ) -> i32 {
+        let items_p = look_counts.items.as_mut_ptr();
+        let cnt_p = index_mapping.as_mut_ptr();
+        let row_head_p = self.row_head.as_ptr();
+        let arena_p = self.arena.as_ptr();
+        let mut size = 0usize;
+        let end = packed.len();
+        let cnt_mask = (1u32 << cnt_bits) - 1;
+        let min_i32 = min;
+        let mut rem_words = total_valid_words;
+        const PF_HEAD: usize = 24;
+        const PF_ARENA: usize = 6;
+
+        #[inline(always)]
+        fn get_word<const RC: bool>(v: u32, cnt_bits: u32, naa: u32) -> usize {
+            let w = v >> cnt_bits;
+            if RC {
+                revcomp_kmer(w, naa) as usize
+            } else {
+                w as usize
+            }
+        }
+
+        macro_rules! touch_rep {
+            ($idx:expr, $c:expr, $rem:expr) => {{
+                let idx = $idx;
+                let cp = unsafe { cnt_p.add(idx as usize) };
+                let old = unsafe { *cp };
+                if old == 0 {
+                    if $rem >= min_i32 {
+                        unsafe { *items_p.add(size) = IndexCount::new(idx, 0) };
+                        size += 1;
+                        unsafe { *cp = $c as u32 };
+                    }
+                } else {
+                    unsafe { *cp = old + ($c as u32) };
+                }
+            }};
+        }
+
+        macro_rules! step_word {
+            ($k:expr) => {{
+                let v = unsafe { *packed.get_unchecked($k) };
+                let j = get_word::<REVCOMP>(v, cnt_bits, revcomp_naa);
+                let j1 = (v & cnt_mask) as i32;
+                let rem = rem_words;
+                rem_words -= j1;
+                let off = unsafe { *row_head_p.add(j) };
+                if off != NO_BLOCK {
+                    if off & INLINE_TAG != 0 {
+                        let idx = (off & 0x00FF_FFFF) as i32;
+                        if idx >= lo_rep && idx < hi_rep {
+                            let ic_cnt = ((off >> 24) & 0x7F) as i32;
+                            let c = if ic_cnt < j1 { ic_cnt } else { j1 };
+                            touch_rep!(idx, c, rem);
+                        }
+                    } else {
+                        let base = off as usize;
+                        let row_len = unsafe { (*arena_p.add(base)).count as usize };
+                        let mut ic_p = unsafe { arena_p.add(base + 1) };
+                        let ic_end = unsafe { ic_p.add(row_len) };
+                        let first_idx = unsafe { (*ic_p).index };
+                        let last_idx = unsafe { (*ic_end.sub(1)).index };
+                        if last_idx >= lo_rep && first_idx < hi_rep {
+                            if first_idx < lo_rep {
+                                if row_len > 16 {
+                                    let slice =
+                                        unsafe { core::slice::from_raw_parts(ic_p, row_len) };
+                                    let skip = slice.partition_point(|x| x.index < lo_rep);
+                                    ic_p = unsafe { ic_p.add(skip) };
+                                } else {
+                                    while ic_p < ic_end && unsafe { (*ic_p).index } < lo_rep {
+                                        ic_p = unsafe { ic_p.add(1) };
+                                    }
+                                }
+                            }
+                            while ic_p < ic_end {
+                                let ic = unsafe { *ic_p };
+                                if ic.index >= hi_rep {
+                                    break;
+                                }
+                                let c = if ic.count < j1 { ic.count } else { j1 };
+                                touch_rep!(ic.index, c, rem);
+                                ic_p = unsafe { ic_p.add(1) };
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        let mut k = 0usize;
+        let head_pf_end = end.saturating_sub(PF_HEAD);
+        while k < head_pf_end {
+            let wh = get_word::<REVCOMP>(
+                unsafe { *packed.get_unchecked(k + PF_HEAD) },
+                cnt_bits,
+                revcomp_naa,
+            );
+            prefetch(unsafe { &*row_head_p.add(wh) });
+            let wa = get_word::<REVCOMP>(
+                unsafe { *packed.get_unchecked(k + PF_ARENA) },
+                cnt_bits,
+                revcomp_naa,
+            );
+            let o = unsafe { *row_head_p.add(wa) };
+            if o & INLINE_TAG == 0 {
+                prefetch(unsafe { &*arena_p.add(o as usize) });
+            }
+            step_word!(k);
+            k += 1;
+        }
+        let arena_pf_end = end.saturating_sub(PF_ARENA);
+        while k < arena_pf_end {
+            let wa = get_word::<REVCOMP>(
+                unsafe { *packed.get_unchecked(k + PF_ARENA) },
+                cnt_bits,
+                revcomp_naa,
+            );
+            let o = unsafe { *row_head_p.add(wa) };
+            if o & INLINE_TAG == 0 {
+                prefetch(unsafe { &*arena_p.add(o as usize) });
+            }
+            step_word!(k);
+            k += 1;
+        }
+        while k < end {
+            step_word!(k);
+            k += 1;
+        }
+
+        let mut kept = 0usize;
+        for j in 0..size {
+            let index = unsafe { (*items_p.add(j)).index };
+            let cp = unsafe { cnt_p.add(index as usize) };
+            let count = unsafe { *cp } as i32;
+            unsafe { *cp = 0 };
+            if count >= min_i32 {
+                unsafe { *items_p.add(kept) = IndexCount::new(index, count) };
+                kept += 1;
+            }
+        }
+        look_counts.size = kept;
+        look_counts.items[kept].count = 0;
+        OK_FUNC
+    }
+
+    /// Keep legacy `count_words_direct` signature for any external callers.
     pub fn count_words_direct(
         &self,
         aan_no: i32,
@@ -3206,126 +3220,18 @@ impl WordTable {
         index_mapping: &mut [u32],
         min: i32,
     ) -> i32 {
-        for j in 0..look_counts.size {
-            index_mapping[look_counts.items[j].index as usize] = 0;
-        }
-        look_counts.size = 0;
-
-        let items = &mut look_counts.items[..];
-        let items_p = items.as_mut_ptr();
-        let index_mapping_p = index_mapping.as_mut_ptr();
-        let row_head_p = self.row_head.as_ptr();
-        let arena_p = self.arena.as_ptr();
-        let row_head_len = self.row_head.len();
-        let arena_len = self.arena.len();
-        let index_mapping_len = index_mapping.len();
-        let items_len = items.len();
-        let mut size = 0usize;
-
-        let we = word_encodes;
-        let wen = word_encodes_no;
-        const PF_HEAD: usize = 24;
-        const PF_ARENA: usize = 6;
-        let end = (aan_no as usize).min(we.len()).min(wen.len());
-        let aan_no_i32 = aan_no;
-        let min_i32 = min;
-        macro_rules! count_word_direct {
-            ($k:expr) => {{
-                let k = $k;
-                let n = unsafe { *wen.get_unchecked(k) };
-                if n != 0 {
-                    let j = unsafe { *we.get_unchecked(k) };
-                    let j1 = n as i32;
-                    let rest = aan_no_i32 - k as i32 + 1;
-                    debug_assert!(j >= 0);
-                    let word = j as usize;
-                    debug_assert!(word < row_head_len);
-                    let off = unsafe { *row_head_p.add(word) };
-                    if off != NO_BLOCK {
-                        let base = off as usize;
-                        debug_assert!(base < arena_len);
-                        let row_len = unsafe { (*arena_p.add(base)).count as usize };
-                        debug_assert!(base + 1 + row_len <= arena_len);
-                        let mut ic_p = unsafe { arena_p.add(base + 1) };
-                        let ic_end = unsafe { ic_p.add(row_len) };
-                        while ic_p < ic_end {
-                            let ic = unsafe { *ic_p };
-                            let c = if ic.count < j1 { ic.count } else { j1 } as u32;
-                            let index = ic.index as usize;
-                            debug_assert!(index < index_mapping_len);
-                            debug_assert!(size + 1 < items_len);
-                            let count_p = unsafe { index_mapping_p.add(index) };
-                            let old = unsafe { *count_p };
-                            if old == 0 {
-                                if rest < min_i32 {
-                                    ic_p = unsafe { ic_p.add(1) };
-                                    continue;
-                                }
-                                unsafe { *items_p.add(size) = IndexCount::new(ic.index, 0) };
-                                size += 1;
-                            }
-                            unsafe { *count_p = old + c };
-                            ic_p = unsafe { ic_p.add(1) };
-                        }
-                    }
-                }
-            }};
-        }
-
-        let mut k = 0usize;
-        let head_prefetch_end = end.saturating_sub(PF_HEAD);
-        while k < head_prefetch_end {
-            let w = unsafe { *we.get_unchecked(k + PF_HEAD) };
-            debug_assert!(w >= 0);
-            prefetch(&self.row_head[w as usize]);
-            let w = unsafe { *we.get_unchecked(k + PF_ARENA) };
-            debug_assert!(w >= 0);
-            let o = self.row_head[w as usize];
-            if o != NO_BLOCK {
-                prefetch(&self.arena[o as usize]);
-            }
-            count_word_direct!(k);
-            k += 1;
-        }
-        let arena_prefetch_end = end.saturating_sub(PF_ARENA);
-        while k < arena_prefetch_end {
-            let w = unsafe { *we.get_unchecked(k + PF_ARENA) };
-            debug_assert!(w >= 0);
-            let o = self.row_head[w as usize];
-            if o != NO_BLOCK {
-                prefetch(&self.arena[o as usize]);
-            }
-            count_word_direct!(k);
-            k += 1;
-        }
-        while k < end {
-            count_word_direct!(k);
-            k += 1;
-        }
-
-        let mut kept = 0usize;
-        for j in 0..size {
-            let index = unsafe { (*items_p.add(j)).index };
-            let count_p = unsafe { index_mapping_p.add(index as usize) };
-            let count = unsafe { *count_p } as i32;
-            if count < min_i32 {
-                unsafe { *count_p = 0 };
-                continue;
-            }
-            unsafe { *items_p.add(kept) = IndexCount::new(index, count) };
-            kept += 1;
-        }
-        look_counts.size = kept;
-        look_counts.items[look_counts.size].count = 0;
-        OK_FUNC
+        self.count_words(
+            aan_no,
+            word_encodes,
+            word_encodes_no,
+            look_counts,
+            index_mapping,
+            false,
+            min,
+        )
     }
 
-    /// Direct `CountWords` variant for the non-fragment nucleotide path.
-    ///
-    /// EST callers also consume `look_counts` only as a candidate list, clearing
-    /// `index_mapping[rep]` before threshold checks. This keeps the same direct
-    /// accumulation/materialisation strategy as `count_words_direct`, while preserving the
-    /// `est=true` leading-negative-word skip used for words containing `N`.
+    /// Keep legacy `count_words_direct_est` signature for any external callers.
     pub fn count_words_direct_est(
         &self,
         aan_no: i32,
@@ -3335,126 +3241,15 @@ impl WordTable {
         index_mapping: &mut [u32],
         min: i32,
     ) -> i32 {
-        for j in 0..look_counts.size {
-            index_mapping[look_counts.items[j].index as usize] = 0;
-        }
-        look_counts.size = 0;
-
-        let items = &mut look_counts.items[..];
-        let items_p = items.as_mut_ptr();
-        let index_mapping_p = index_mapping.as_mut_ptr();
-        let row_head_p = self.row_head.as_ptr();
-        let arena_p = self.arena.as_ptr();
-        let row_head_len = self.row_head.len();
-        let arena_len = self.arena.len();
-        let index_mapping_len = index_mapping.len();
-        let items_len = items.len();
-        let mut size = 0usize;
-
-        let we = word_encodes;
-        let wen = word_encodes_no;
-        let mut j0 = 0usize;
-        while j0 < we.len() && we[j0] < 0 {
-            j0 += 1;
-        }
-
-        const PF_HEAD: usize = 24;
-        const PF_ARENA: usize = 6;
-        let end = (aan_no as usize).min(we.len()).min(wen.len());
-        let aan_no_i32 = aan_no;
-        let min_i32 = min;
-        macro_rules! count_word_direct {
-            ($k:expr) => {{
-                let k = $k;
-                let n = unsafe { *wen.get_unchecked(k) };
-                if n != 0 {
-                    let j = unsafe { *we.get_unchecked(k) };
-                    let j1 = n as i32;
-                    let rest = aan_no_i32 - k as i32 + 1;
-                    debug_assert!(j >= 0);
-                    let word = j as usize;
-                    debug_assert!(word < row_head_len);
-                    let off = unsafe { *row_head_p.add(word) };
-                    if off != NO_BLOCK {
-                        let base = off as usize;
-                        debug_assert!(base < arena_len);
-                        let row_len = unsafe { (*arena_p.add(base)).count as usize };
-                        debug_assert!(base + 1 + row_len <= arena_len);
-                        let mut ic_p = unsafe { arena_p.add(base + 1) };
-                        let ic_end = unsafe { ic_p.add(row_len) };
-                        while ic_p < ic_end {
-                            let ic = unsafe { *ic_p };
-                            let c = if ic.count < j1 { ic.count } else { j1 } as u32;
-                            let index = ic.index as usize;
-                            debug_assert!(index < index_mapping_len);
-                            debug_assert!(size + 1 < items_len);
-                            let count_p = unsafe { index_mapping_p.add(index) };
-                            let old = unsafe { *count_p };
-                            if old == 0 {
-                                if rest < min_i32 {
-                                    ic_p = unsafe { ic_p.add(1) };
-                                    continue;
-                                }
-                                unsafe { *items_p.add(size) = IndexCount::new(ic.index, 0) };
-                                size += 1;
-                            }
-                            unsafe { *count_p = old + c };
-                            ic_p = unsafe { ic_p.add(1) };
-                        }
-                    }
-                }
-            }};
-        }
-
-        let mut k = j0;
-        let head_prefetch_end = end.saturating_sub(PF_HEAD);
-        while k < head_prefetch_end {
-            let w = unsafe { *we.get_unchecked(k + PF_HEAD) };
-            if w >= 0 {
-                prefetch(&self.row_head[w as usize]);
-            }
-            let w = unsafe { *we.get_unchecked(k + PF_ARENA) };
-            if w >= 0 {
-                let o = self.row_head[w as usize];
-                if o != NO_BLOCK {
-                    prefetch(&self.arena[o as usize]);
-                }
-            }
-            count_word_direct!(k);
-            k += 1;
-        }
-        let arena_prefetch_end = end.saturating_sub(PF_ARENA);
-        while k < arena_prefetch_end {
-            let w = unsafe { *we.get_unchecked(k + PF_ARENA) };
-            if w >= 0 {
-                let o = self.row_head[w as usize];
-                if o != NO_BLOCK {
-                    prefetch(&self.arena[o as usize]);
-                }
-            }
-            count_word_direct!(k);
-            k += 1;
-        }
-        while k < end {
-            count_word_direct!(k);
-            k += 1;
-        }
-
-        let mut kept = 0usize;
-        for j in 0..size {
-            let index = unsafe { (*items_p.add(j)).index };
-            let count_p = unsafe { index_mapping_p.add(index as usize) };
-            let count = unsafe { *count_p } as i32;
-            if count < min_i32 {
-                unsafe { *count_p = 0 };
-                continue;
-            }
-            unsafe { *items_p.add(kept) = IndexCount::new(index, count) };
-            kept += 1;
-        }
-        look_counts.size = kept;
-        look_counts.items[look_counts.size].count = 0;
-        OK_FUNC
+        self.count_words(
+            aan_no,
+            word_encodes,
+            word_encodes_no,
+            look_counts,
+            index_mapping,
+            true,
+            min,
+        )
     }
 }
 
@@ -3746,7 +3541,7 @@ pub struct LineReader<R: std::io::Read> {
 impl<R: std::io::Read> LineReader<R> {
     pub fn new(inner: R) -> LineReader<R> {
         LineReader {
-            inner: std::io::BufReader::with_capacity(1 << 16, inner),
+            inner: std::io::BufReader::with_capacity(1 << 20, inner),
             pos: 0,
         }
     }
@@ -3758,7 +3553,6 @@ impl<R: std::io::Read> LineReader<R> {
         use std::io::BufRead;
         let limit = max - 1;
         let mut got = 0usize;
-        let mut out: Vec<u8> = Vec::new();
         loop {
             let available = match self.inner.fill_buf() {
                 Ok(b) => b,
@@ -3768,18 +3562,21 @@ impl<R: std::io::Read> LineReader<R> {
             if available.is_empty() {
                 break;
             }
+            if got == 0 {
+                buf.clear();
+            }
             let room = limit - got;
             let take = available.len().min(room);
             match available[..take].iter().position(|&c| c == b'\n') {
                 Some(p) => {
-                    out.extend_from_slice(&available[..=p]);
+                    buf.extend_from_slice(&available[..=p]);
                     self.inner.consume(p + 1);
                     self.pos += (p + 1) as u64;
                     got += p + 1;
                     break;
                 }
                 None => {
-                    out.extend_from_slice(&available[..take]);
+                    buf.extend_from_slice(&available[..take]);
                     self.inner.consume(take);
                     self.pos += take as u64;
                     got += take;
@@ -3789,12 +3586,7 @@ impl<R: std::io::Read> LineReader<R> {
                 }
             }
         }
-        if got == 0 {
-            return false;
-        }
-        buf.clear();
-        buf.extend_from_slice(&out);
-        true
+        got != 0
     }
 
     /// `ftell` / `gztell`
@@ -3805,12 +3597,6 @@ impl<R: std::io::Read> LineReader<R> {
 
 /// The input database reopened for output writing: `WriteClusters` seeks back to each
 /// representative's `des_begin` and copies `tot_length` bytes verbatim.
-///
-/// Plain files seek directly. Gzip streams cannot seek backwards, so a backward seek
-/// restarts decompression from the beginning -- which is what `gzseek` does internally,
-/// and why the `-sf` help text warns that it is slow on `.gz` input.
-// Boxing the gzip arm would move the decoder to the heap to save stack on the plain-file
-// arm, but exactly one of these is constructed per output file, so the saving is nil.
 #[allow(clippy::large_enum_variant)]
 enum RecordSource {
     Plain(std::fs::File),
@@ -3836,6 +3622,10 @@ impl RecordSource {
         } else {
             RecordSource::Plain(f)
         }
+    }
+
+    fn is_gz_src(&self) -> bool {
+        matches!(self, RecordSource::Gz { .. })
     }
 
     /// `fseek( fin, offset, SEEK_SET )` / `gzseek( fin, offset, SEEK_SET )`
@@ -3879,26 +3669,216 @@ impl std::io::Read for RecordSource {
     }
 }
 
-/// The body of `WriteClusters`: for each selected record, seek to `des_begin` and copy
-/// `tot_length` bytes, in `MAX_LINE_SIZE` chunks exactly as upstream does.
-fn copy_records<W: std::io::Write>(src: &mut RecordSource, out: &mut W, records: &[(u64, i32)]) {
-    let mut buf = vec![0u8; MAX_LINE_SIZE];
-    for &(des_begin, tot_length) in records {
-        src.seek(des_begin);
-        let count = tot_length as usize / MAX_LINE_SIZE;
-        let rest = tot_length as usize % MAX_LINE_SIZE;
+#[inline]
+fn copy_one_record<W: std::io::Write>(
+    src: &mut RecordSource,
+    out: &mut W,
+    buf: &mut [u8],
+    des_begin: u64,
+    tot_length: i32,
+) {
+    let count = tot_length as usize / MAX_LINE_SIZE;
+    let rest = tot_length as usize % MAX_LINE_SIZE;
+    #[cfg(unix)]
+    if let RecordSource::Plain(f) = src {
+        use std::os::unix::fs::FileExt;
+        let mut off = des_begin;
         for _ in 0..count {
-            if read_exactly(src, &mut buf[..MAX_LINE_SIZE]) == 0 {
+            if f.read_exact_at(&mut buf[..MAX_LINE_SIZE], off).is_err() {
                 bomb_error("Can not swap in sequence");
             }
             let _ = out.write_all(&buf[..MAX_LINE_SIZE]);
+            off += MAX_LINE_SIZE as u64;
         }
         if rest != 0 {
-            if read_exactly(src, &mut buf[..rest]) == 0 {
+            if f.read_exact_at(&mut buf[..rest], off).is_err() {
                 bomb_error("Can not swap in sequence");
             }
             let _ = out.write_all(&buf[..rest]);
         }
+        return;
+    }
+    src.seek(des_begin);
+    for _ in 0..count {
+        if read_exactly(src, &mut buf[..MAX_LINE_SIZE]) == 0 {
+            bomb_error("Can not swap in sequence");
+        }
+        let _ = out.write_all(&buf[..MAX_LINE_SIZE]);
+    }
+    if rest != 0 {
+        if read_exactly(src, &mut buf[..rest]) == 0 {
+            bomb_error("Can not swap in sequence");
+        }
+        let _ = out.write_all(&buf[..rest]);
+    }
+}
+
+struct TempFileGuard(std::path::PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn create_spill_temp_file() -> Option<(std::fs::File, TempFileGuard)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("cdhit_gz_spill_{pid}_{id}.tmp"));
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            return Some((file, TempFileGuard(path)));
+        }
+    }
+    None
+}
+
+/// The body of `WriteClusters`: for each selected record, seek to `des_begin` and copy
+/// `tot_length` bytes. For `.gz` inputs requested out-of-order (e.g. `-sf 1`), performs a
+/// single forward decompression pass rather than restarting gzip from byte 0 per record,
+/// bounding RAM to `max_arena_bytes` (spilling to a temporary file or bounded chunks when
+/// the output exceeds that limit).
+fn copy_records<W: std::io::Write>(
+    src: &mut RecordSource,
+    out: &mut W,
+    records: &[(u64, i32)],
+    max_arena_bytes: usize,
+) {
+    if src.is_gz_src() && records.len() > 1 {
+        let is_monotone = records.windows(2).all(|w| w[0].0 <= w[1].0);
+        if !is_monotone {
+            let total_bytes: usize = records
+                .iter()
+                .map(|&(_, len)| len.max(0) as usize)
+                .fold(0usize, |acc, x| acc.saturating_add(x));
+            if total_bytes <= max_arena_bytes {
+                let mut order: Vec<(u64, i32, usize)> = records
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(off, len))| (off, len, i))
+                    .collect();
+                order.sort_unstable_by_key(|&(off, _, _)| off);
+                let mut arena: Vec<u8> = Vec::with_capacity(total_bytes);
+                let mut spans: Vec<(usize, usize)> = vec![(0, 0); records.len()];
+                for (off, len, out_idx) in order {
+                    src.seek(off);
+                    let start = arena.len();
+                    let ulen = len as usize;
+                    arena.resize(start + ulen, 0);
+                    if ulen != 0 && read_exactly(src, &mut arena[start..start + ulen]) == 0 {
+                        bomb_error("Can not swap in sequence");
+                    }
+                    spans[out_idx] = (start, ulen);
+                }
+                for (start, ulen) in spans {
+                    let _ = out.write_all(&arena[start..start + ulen]);
+                }
+                return;
+            }
+
+            // Output exceeds the in-memory cap: stream a single forward `.gz` pass into a
+            // seekable temporary file using a fixed `MAX_LINE_SIZE` buffer, then emit in
+            // output order.
+            if let Some((tmp_file, _guard)) = create_spill_temp_file() {
+                use std::io::Seek;
+                let mut order: Vec<(u64, i32, usize)> = records
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(off, len))| (off, len, i))
+                    .collect();
+                order.sort_unstable_by_key(|&(off, _, _)| off);
+                let mut spans: Vec<(u64, i32)> = vec![(0, 0); records.len()];
+                let mut buf = vec![0u8; MAX_LINE_SIZE];
+                let mut tmp_out = std::io::BufWriter::with_capacity(1 << 20, tmp_file);
+                let mut tmp_pos = 0u64;
+                for (off, len, out_idx) in order {
+                    spans[out_idx] = (tmp_pos, len);
+                    copy_one_record(src, &mut tmp_out, &mut buf, off, len);
+                    tmp_pos += len.max(0) as u64;
+                }
+                if tmp_out.flush().is_ok() {
+                    if let Ok(mut tmp_file) = tmp_out.into_inner() {
+                        if tmp_file.seek(std::io::SeekFrom::Start(0)).is_ok() {
+                            let mut tmp_src = RecordSource::Plain(tmp_file);
+                            for (tmp_off, len) in spans {
+                                copy_one_record(&mut tmp_src, out, &mut buf, tmp_off, len);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // Fallback if temp file creation fails: process consecutive output chunks,
+            // each bounded by `max_arena_bytes`, sorting only within each chunk.
+            let cap = max_arena_bytes.max(MAX_LINE_SIZE);
+            let mut arena: Vec<u8> = Vec::new();
+            let mut buf = vec![0u8; MAX_LINE_SIZE];
+            let mut idx = 0usize;
+            while idx < records.len() {
+                let first_len = records[idx].1.max(0) as usize;
+                if first_len > cap {
+                    copy_one_record(src, out, &mut buf, records[idx].0, records[idx].1);
+                    idx += 1;
+                    continue;
+                }
+                let mut chunk_end = idx;
+                let mut chunk_bytes = 0usize;
+                while chunk_end < records.len() {
+                    let rlen = records[chunk_end].1.max(0) as usize;
+                    if chunk_end > idx && chunk_bytes.saturating_add(rlen) > cap {
+                        break;
+                    }
+                    chunk_bytes = chunk_bytes.saturating_add(rlen);
+                    chunk_end += 1;
+                }
+                let chunk = &records[idx..chunk_end];
+                let mut order: Vec<(u64, i32, usize)> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(off, len))| (off, len, i))
+                    .collect();
+                order.sort_unstable_by_key(|&(off, _, _)| off);
+                arena.clear();
+                let mut spans: Vec<(usize, usize)> = vec![(0, 0); chunk.len()];
+                for (off, len, out_idx) in order {
+                    src.seek(off);
+                    let start = arena.len();
+                    let ulen = len as usize;
+                    arena.resize(start + ulen, 0);
+                    if ulen != 0 && read_exactly(src, &mut arena[start..start + ulen]) == 0 {
+                        bomb_error("Can not swap in sequence");
+                    }
+                    spans[out_idx] = (start, ulen);
+                }
+                for (start, ulen) in spans {
+                    let _ = out.write_all(&arena[start..start + ulen]);
+                }
+                idx = chunk_end;
+            }
+            return;
+        }
+    }
+    let mut buf = vec![0u8; MAX_LINE_SIZE];
+    for &(des_begin, tot_length) in records {
+        copy_one_record(src, out, &mut buf, des_begin, tot_length);
+    }
+}
+
+fn gz_copy_arena_limit(options: &Options) -> usize {
+    const MIN_CAP: usize = 4 * 1024 * 1024;
+    const MAX_CAP: usize = 64 * 1024 * 1024;
+    if options.max_memory == 0 {
+        MAX_CAP
+    } else {
+        (options.max_memory / 8).clamp(MIN_CAP, MAX_CAP)
     }
 }
 
@@ -4021,7 +4001,26 @@ impl SequenceDB {
                         if options.trim_len > 0 {
                             one.trim(options.trim_len);
                         }
-                        self.sequences.push(one.clone());
+                        let moved_data = std::mem::take(&mut one.data);
+                        let moved_id = std::mem::take(&mut one.identifier);
+                        self.sequences.push(Sequence {
+                            data: moved_data,
+                            size: one.size,
+                            size_r2: 0,
+                            swap: one.swap,
+                            offset: one.offset,
+                            des_begin: one.des_begin,
+                            des_begin2: one.des_begin2,
+                            tot_length: one.tot_length,
+                            tot_length2: one.tot_length2,
+                            identifier: moved_id,
+                            index: one.index,
+                            state: one.state,
+                            cluster_id: one.cluster_id,
+                            identity: one.identity,
+                            distance: 2.0,
+                            coverage: one.coverage,
+                        });
                     }
                 }
                 one.size = 0;
@@ -4300,7 +4299,7 @@ impl SequenceDB {
     /// COMPAT: `options` is unread here. Upstream's only use of it is to forward it to
     /// `WriteClustersgz` for `.gz` input (`cdhit-common.c++:2385`), and that dispatch lives
     /// in `RecordSource::open` in the port. The argument is kept so the call sites match.
-    pub fn write_clusters(&self, db: &str, newdb: &str, _options: &Options) {
+    pub fn write_clusters(&self, db: &str, newdb: &str, options: &Options) {
         let n = self.rep_seqs.len();
         let mut sorting: Vec<u64> = (0..n)
             .map(|i| {
@@ -4315,7 +4314,7 @@ impl SequenceDB {
             Ok(f) => f,
             Err(_) => bomb_error("file opening failed"),
         };
-        let mut fout = std::io::BufWriter::with_capacity(1 << 16, fout);
+        let mut fout = std::io::BufWriter::with_capacity(1 << 20, fout);
 
         let records: Vec<(u64, i32)> = sorting
             .iter()
@@ -4324,7 +4323,7 @@ impl SequenceDB {
                 (seq.des_begin, seq.tot_length)
             })
             .collect();
-        copy_records(&mut fin, &mut fout, &records);
+        copy_records(&mut fin, &mut fout, &records, gz_copy_arena_limit(options));
     }
 
     /// `SequenceDB::WriteClusters( db, db_pe, newdb, newdb_pe, options )`
@@ -4378,7 +4377,7 @@ impl SequenceDB {
             Ok(f) => f,
             Err(_) => bomb_error("file opening failed"),
         };
-        let mut fout = std::io::BufWriter::with_capacity(1 << 16, fout);
+        let mut fout = std::io::BufWriter::with_capacity(1 << 20, fout);
         let mut fout_pe = std::io::BufWriter::with_capacity(1 << 16, fout_pe);
 
         let r1: Vec<(u64, i32)> = (0..n)
@@ -4387,8 +4386,9 @@ impl SequenceDB {
         let r2: Vec<(u64, i32)> = (0..n)
             .map(|i| (pick(i).des_begin2, pick(i).tot_length2))
             .collect();
-        copy_records(&mut fin, &mut fout, &r1);
-        copy_records(&mut fin_pe, &mut fout_pe, &r2);
+        let arena_limit = gz_copy_arena_limit(options);
+        copy_records(&mut fin, &mut fout, &r1, arena_limit);
+        copy_records(&mut fin_pe, &mut fout_pe, &r2, arena_limit);
     }
 
     /// `SequenceDB::DivideSave`
@@ -4406,10 +4406,11 @@ impl SequenceDB {
         }
 
         let mut fin = RecordSource::open(db);
+        let mut copy_buf = vec![0u8; MAX_LINE_SIZE];
         let mut seg_size: usize = 0;
         let mut seg = 0;
         let mut fout = std::io::BufWriter::with_capacity(
-            1 << 16,
+            1 << 20,
             std::fs::File::create(format!("{}-{}", newdb, 0))
                 .unwrap_or_else(|_| bomb_error("file opening failed")),
         );
@@ -4422,14 +4423,14 @@ impl SequenceDB {
                 seg += 1;
                 let _ = std::io::Write::flush(&mut fout);
                 fout = std::io::BufWriter::with_capacity(
-                    1 << 16,
+                    1 << 20,
                     std::fs::File::create(format!("{}-{}", newdb, seg))
                         .unwrap_or_else(|_| bomb_error("file opening failed")),
                 );
                 seg_size = seq.size as usize;
             }
 
-            copy_records(&mut fin, &mut fout, &[(seq.des_begin, seq.tot_length)]);
+            copy_one_record(&mut fin, &mut fout, &mut copy_buf, seq.des_begin, seq.tot_length);
         }
         let _ = std::io::Write::flush(&mut fout);
     }
@@ -4448,7 +4449,7 @@ impl SequenceDB {
             let f = std::fs::File::create(&db_clstr_bak).unwrap_or_else(|_| {
                 bomb_error("file opening failed");
             });
-            let mut fout = std::io::BufWriter::new(f);
+            let mut fout = std::io::BufWriter::with_capacity(1 << 20, f);
             for &s in sorting.iter() {
                 let seq = &self.sequences[(s & 0xffffffff) as usize];
                 seq.print_info(seq.cluster_id, &mut fout, options);
@@ -4457,35 +4458,49 @@ impl SequenceDB {
 
         cdhit_println!("writing clustering information");
         let m = self.rep_seqs.len();
-        let mut clusters: Vec<Vec<usize>> = vec![Vec::new(); m];
+        // Flat CSR layout: 3 allocations total instead of `m` separate Vecs.
+        let mut counts = vec![0u32; m];
         for &s in sorting.iter() {
             let k = (s & 0xffffffff) as usize;
-            let id = self.sequences[k].cluster_id;
-            clusters[id as usize].push(k);
+            counts[self.sequences[k].cluster_id as usize] += 1;
+        }
+        let mut offsets = vec![0usize; m + 1];
+        for i in 0..m {
+            offsets[i + 1] = offsets[i] + counts[i] as usize;
+        }
+        let mut members = vec![0u32; n];
+        let mut cursor = offsets[..m].to_vec();
+        for &s in sorting.iter() {
+            let k = (s & 0xffffffff) as usize;
+            let id = self.sequences[k].cluster_id as usize;
+            members[cursor[id]] = k as u32;
+            cursor[id] += 1;
         }
 
         let f = std::fs::File::create(&db_clstr).unwrap_or_else(|_| {
             bomb_error("file opening failed");
         });
-        let mut fout = std::io::BufWriter::with_capacity(1 << 16, f);
+        let mut fout = std::io::BufWriter::with_capacity(1 << 20, f);
 
         if options.sort_output != 0 {
-            let mut clstr_size: Vec<i32> = clusters.iter().map(|c| c.len() as i32).collect();
+            let mut clstr_size: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
             let mut clstr_idx1: Vec<i32> = (0..m as i32).collect();
             quick_sort_idxr(&mut clstr_size, &mut clstr_idx1, 0, m as i32 - 1);
 
             for i in 0..m {
                 let i0 = clstr_idx1[i] as usize;
                 let _ = writeln!(fout, ">Cluster {}", i);
-                for (k, &member) in clusters[i0].iter().enumerate() {
-                    self.sequences[member].print_info(k as i32, &mut fout, options);
+                let slice = &members[offsets[i0]..offsets[i0 + 1]];
+                for (k, &member) in slice.iter().enumerate() {
+                    self.sequences[member as usize].print_info(k as i32, &mut fout, options);
                 }
             }
         } else {
             for i in 0..m {
                 let _ = writeln!(fout, ">Cluster {}", i);
-                for (k, &member) in clusters[i].iter().enumerate() {
-                    self.sequences[member].print_info(k as i32, &mut fout, options);
+                let slice = &members[offsets[i]..offsets[i + 1]];
+                for (k, &member) in slice.iter().enumerate() {
+                    self.sequences[member as usize].print_info(k as i32, &mut fout, options);
                 }
             }
         }
@@ -4509,7 +4524,7 @@ impl SequenceDB {
             let f = std::fs::File::create(&db_clstr_bak).unwrap_or_else(|_| {
                 bomb_error("file opening failed");
             });
-            let mut fout = std::io::BufWriter::new(f);
+            let mut fout = std::io::BufWriter::with_capacity(1 << 20, f);
             for &sv in sorting.iter() {
                 let seq = &other.sequences[(sv & 0xffffffff) as usize];
                 seq.print_info(seq.cluster_id, &mut fout, options);
@@ -4522,24 +4537,39 @@ impl SequenceDB {
         }
 
         cdhit_println!("writing clustering information");
-        let mut clusters: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut counts = vec![0u32; n];
+        let mut total_red = 0usize;
         for i in 0..n2 {
-            let id = self.sequences[i].cluster_id;
             if self.sequences[i].state & IS_REDUNDANT != 0 {
-                clusters[id as usize].push(i);
+                counts[self.sequences[i].cluster_id as usize] += 1;
+                total_red += 1;
+            }
+        }
+        let mut offsets = vec![0usize; n + 1];
+        for i in 0..n {
+            offsets[i + 1] = offsets[i] + counts[i] as usize;
+        }
+        let mut members = vec![0u32; total_red];
+        let mut cursor = offsets[..n].to_vec();
+        for i in 0..n2 {
+            if self.sequences[i].state & IS_REDUNDANT != 0 {
+                let id = self.sequences[i].cluster_id as usize;
+                members[cursor[id]] = i as u32;
+                cursor[id] += 1;
             }
         }
 
         let f = std::fs::File::create(&db_clstr).unwrap_or_else(|_| {
             bomb_error("file opening failed");
         });
-        let mut fout = std::io::BufWriter::with_capacity(1 << 16, f);
+        let mut fout = std::io::BufWriter::with_capacity(1 << 20, f);
         for i in 0..n {
             let seq = &other.sequences[i];
             let _ = writeln!(fout, ">Cluster {}", i);
             seq.print_info(0, &mut fout, options);
-            for (k, &member) in clusters[i].iter().enumerate() {
-                self.sequences[member].print_info(k as i32 + 1, &mut fout, options);
+            let slice = &members[offsets[i]..offsets[i + 1]];
+            for (k, &member) in slice.iter().enumerate() {
+                self.sequences[member as usize].print_info(k as i32 + 1, &mut fout, options);
             }
         }
     }
@@ -4967,13 +4997,23 @@ impl WorkingBuffer {
             aap_begin: Vec::new(),
             look_counts: LookCounts::new(0),
             index_mapping: Vec::new(),
+            direct_counts: Vec::new(),
+            unique_words: Vec::new(),
+            unique_counts: Vec::new(),
+            unique_words_comp: Vec::new(),
+            last_skip: 0,
             score_mat: Vec::new(),
             back_mat: Vec::new(),
+            dp_prev_i32: Vec::new(),
+            dp_cur_i32: Vec::new(),
+            dp_extra: Vec::new(),
+            dp_prev_i64: Vec::new(),
+            dp_cur_i64: Vec::new(),
             dp_stride: 0,
             diag_score: Vec::new(),
             aan_list_comp: Vec::new(),
             seqi_comp: Vec::new(),
-            simd: SimdDiag::default(),
+            simd: crate::simd_diag::SimdDiag::default(),
             total_bytes: 0,
         };
         b.set(frag, maxlen, max_diag_len, options);
@@ -5008,6 +5048,12 @@ impl WorkingBuffer {
         };
         self.look_counts = LookCounts::new(frag + 2);
         self.index_mapping.resize(frag + 2, 0);
+        self.direct_counts.resize(frag + 2, 0);
+        self.unique_words.reserve(max_len);
+        self.unique_counts.reserve(max_len);
+        if est {
+            self.unique_words_comp.reserve(max_len);
+        }
         // `diag_score.resize( MAX_DIAG )` upstream, where MAX_DIAG == 2 * MAX_SEQ; the
         // requirement is only `len1 + len2 - 1`, so it is sized from the input here. The
         // *accounting* below still uses MAX_DIAG, because `total_bytes` feeds the table
@@ -5033,6 +5079,110 @@ impl WorkingBuffer {
         add(&mut tb, max_len * (band * 4 + 16)); // score rows, sizeof(VectorInt) == 16
         add(&mut tb, max_len * (band * 4 + 16)); // back rows, sizeof(VectorInt64) == 16
         self.total_bytes = tb;
+    }
+
+    /// Ensure table-indexed scratch buffers can hold `need` representatives.
+    #[inline]
+    pub fn ensure_table_cap(&mut self, need: usize) {
+        if self.look_counts.items.len() < need {
+            self.look_counts.items.resize(need, IndexCount::default());
+        }
+        if self.index_mapping.len() < need {
+            self.index_mapping.resize(need, 0);
+        }
+        if self.direct_counts.len() < need {
+            self.direct_counts.resize(need, 0);
+        }
+    }
+
+    /// Fast rolling $O(L)$ k-mer encoder producing compacted unique `(word, count)` arrays
+    /// in `self.unique_words` and `self.unique_counts` (no `n == 0` holes, no `-1` entries).
+    pub fn encode_words_dense(
+        &mut self,
+        seq: &Sequence,
+        naa: i32,
+        est: bool,
+        naa_tab: &Naa,
+    ) -> i32 {
+        let seqi = &seq.data;
+        let len = seq.size as usize;
+        let naa_u = naa as usize;
+        if len < naa_u {
+            self.unique_words.clear();
+            self.unique_counts.clear();
+            return 0;
+        }
+        let aan_no = len - naa_u + 1;
+        let raw = &mut self.word_encodes;
+        let valid_len: usize;
+        let skip: i32;
+
+        if est {
+            let mask: u32 = (1u32 << (2 * naa_u)) - 1;
+            let mut code: u32 = 0;
+            let mut valid_run: usize = 0;
+            let mut out = 0usize;
+            for &b in &seqi[..len] {
+                if b < 4 {
+                    code = ((code << 2) | (b as u32)) & mask;
+                    valid_run += 1;
+                    if valid_run >= naa_u {
+                        unsafe { *raw.get_unchecked_mut(out) = code as i32 };
+                        out += 1;
+                    }
+                } else {
+                    valid_run = 0;
+                }
+            }
+            valid_len = out;
+            skip = (aan_no - out) as i32;
+        } else {
+            // Rolling base-21 (or arbitrary naa1) k-mer encoding: 1 sub + 1 mul + 1 add per residue.
+            let base = naa_tab.naan_array[1];
+            let high_pow = naa_tab.naan_array[naa_u - 1];
+            let mut code: i32 = 0;
+            for k in 0..naa_u {
+                code = code
+                    .wrapping_mul(base)
+                    .wrapping_add(unsafe { *seqi.get_unchecked(k) } as i32);
+            }
+            unsafe { *raw.get_unchecked_mut(0) = code };
+            for j in 1..aan_no {
+                let out_c = unsafe { *seqi.get_unchecked(j - 1) } as i32;
+                let in_c = unsafe { *seqi.get_unchecked(j + naa_u - 1) } as i32;
+                code = code
+                    .wrapping_sub(out_c.wrapping_mul(high_pow))
+                    .wrapping_mul(base)
+                    .wrapping_add(in_c);
+                unsafe { *raw.get_unchecked_mut(j) = code };
+            }
+            valid_len = aan_no;
+            skip = 0;
+        }
+
+        self.unique_words.clear();
+        self.unique_counts.clear();
+        if valid_len == 0 {
+            return skip;
+        }
+        let slice = &mut raw[..valid_len];
+        slice.sort_unstable();
+
+        let mut prev = slice[0];
+        let mut cnt = 1u32;
+        for &w in &slice[1..] {
+            if w == prev {
+                cnt += 1;
+            } else {
+                self.unique_words.push(prev);
+                self.unique_counts.push(cnt);
+                prev = w;
+                cnt = 1;
+            }
+        }
+        self.unique_words.push(prev);
+        self.unique_counts.push(cnt);
+        skip
     }
 
     /// `WorkingBuffer::EncodeWords`
@@ -5099,6 +5249,10 @@ impl WorkingBuffer {
     pub fn compute_aap(&mut self, seqi: &[u8], size: i32, naa_tab: &Naa) {
         let naa1 = naa_tab.naa1();
         self.simd.prepare_query_aa(seqi, size, naa1);
+        // Skip building scalar inverted index when SIMD handles this query length.
+        if crate::simd_diag::simd_diag_supported() && size <= crate::simd_diag::SIMD_DIAG_MAX_LEN1 {
+            return;
+        }
         let naa2 = naa_tab.naa2() as usize;
         let len1 = size - 1;
         for sk in 0..naa2 {
@@ -5123,11 +5277,16 @@ impl WorkingBuffer {
     }
 
     /// `WorkingBuffer::ComputeAAP2`
-    ///
-    /// Also groups the query's 4-mers for the vectorised diagonal test; both indexes
-    /// describe the same query and are rebuilt at the same moments.
     pub fn compute_aap2(&mut self, seqi: &[u8], size: i32, naa_tab: &Naa) {
-        self.simd.prepare_query(seqi, size);
+        self.compute_aap2_opt(seqi, size, naa_tab, false);
+    }
+
+    pub fn compute_aap2_opt(&mut self, seqi: &[u8], size: i32, naa_tab: &Naa, use_bitplane: bool) {
+        self.simd.prepare_query(seqi, size, use_bitplane);
+        // Skip building scalar inverted index when SIMD handles this query length.
+        if crate::simd_diag::simd_diag_supported() && size <= crate::simd_diag::SIMD_DIAG_MAX_LEN1 {
+            return;
+        }
         let naa1 = naa_tab.naa1();
         let naa2 = naa_tab.naa2();
         let naa3 = naa_tab.naa3();
@@ -5238,20 +5397,31 @@ impl SequenceDB {
                     table.add_word_counts_frag(aan_no, &mut we, &mut wen, frg1, frag_size);
                     buffer.word_encodes_backup = we;
                     buffer.word_encodes_no = wen;
-                } else {
-                    table.add_word_counts(
-                        aan_no,
-                        &buffer.word_encodes,
-                        &buffer.word_encodes_no,
-                        table.sequences.len() as i32,
+                    table.push_rep_meta(
+                        id as usize,
+                        &seq,
                         options.is_est,
+                        options.cluster_thd,
+                        g.naa.naa1(),
                     );
-                }
-                table.sequences.push(id as usize);
-                if frag_size != 0 {
                     while (table.sequences.len() as i32) < table.frag_count {
-                        table.sequences.push(id as usize);
+                        table.push_rep_frag_pad(id as usize, &seq);
                     }
+                } else {
+                    table.add_word_counts_dense_prefix(
+                        &buffer.unique_words,
+                        &buffer.unique_counts,
+                        buffer.last_skip,
+                        aan_no,
+                        table.sequences.len() as i32,
+                    );
+                    table.push_rep_meta(
+                        id as usize,
+                        &seq,
+                        options.is_est,
+                        options.cluster_thd,
+                        g.naa.naa1(),
+                    );
                 }
             }
         }
@@ -5409,6 +5579,87 @@ impl Options {
     }
 }
 
+/// Lightweight copy of the mutable clustering metadata on `Sequence`, enabling
+/// read-only speculative parallel checks against `WordTable` without cloning `data`.
+#[derive(Clone, Copy)]
+struct SeqMeta {
+    size: i32,
+    state: i16,
+    cluster_id: i32,
+    identity: f32,
+    distance: f32,
+    coverage: [i32; 4],
+}
+
+impl SeqMeta {
+    #[inline]
+    fn from_seq(seq: &Sequence) -> Self {
+        SeqMeta {
+            size: seq.size,
+            state: seq.state,
+            cluster_id: seq.cluster_id,
+            identity: seq.identity,
+            distance: seq.distance,
+            coverage: seq.coverage,
+        }
+    }
+
+    #[inline]
+    fn write_to(&self, seq: &mut Sequence) {
+        seq.state = self.state;
+        seq.cluster_id = self.cluster_id;
+        seq.identity = self.identity;
+        seq.distance = self.distance;
+        seq.coverage = self.coverage;
+    }
+}
+
+#[inline]
+fn unpack_cached_to_dense(
+    cw: &crate::word_cache::CachedWords<'_>,
+    words: &mut Vec<i32>,
+    counts: &mut Vec<u32>,
+) {
+    words.clear();
+    counts.clear();
+    let cnt_bits = cw.cnt_bits;
+    let cnt_mask = (1u32 << cnt_bits) - 1;
+    let mut p = 0usize;
+    let plen = cw.packed.len();
+    while p < plen {
+        let v = unsafe { *cw.packed.get_unchecked(p) };
+        p += 1;
+        let w = (v >> cnt_bits) as i32;
+        let mut c = v & cnt_mask;
+        if c == 0 {
+            c = unsafe { *cw.packed.get_unchecked(p) };
+            p += 1;
+        }
+        words.push(w);
+        counts.push(c);
+    }
+}
+
+#[inline]
+fn check_one_meta(
+    seq_data: &[u8],
+    meta: &mut SeqMeta,
+    cached: Option<crate::word_cache::CachedWords<'_>>,
+    db: &[Sequence],
+    table: &WordTable,
+    delta: Option<&crate::delta_table::SmallWordTable>,
+    param: &mut WorkingParam,
+    buf: &mut WorkingBuffer,
+    g: Globals,
+) -> i32 {
+    param.len_upper_bound = upper_bound_length_rep(meta.size, g.options);
+    if g.options.is_est {
+        check_one_est_meta(seq_data, meta, cached, db, table, delta, param, buf, g)
+    } else {
+        check_one_aa_meta(seq_data, meta, cached, db, table, delta, param, buf, g)
+    }
+}
+
 /// `SequenceDB::CheckOne`
 pub fn check_one(
     seq: &mut Sequence,
@@ -5435,25 +5686,43 @@ pub fn check_one_aa(
     buf: &mut WorkingBuffer,
     g: Globals,
 ) -> i32 {
+    let mut meta = SeqMeta::from_seq(seq);
+    let flag = check_one_aa_meta(&seq.data, &mut meta, None, db, table, None, param, buf, g);
+    meta.write_to(seq);
+    if flag == 1 && !g.options.cluster_best {
+        seq.clear();
+        seq.state |= IS_REDUNDANT;
+    }
+    flag
+}
+
+fn check_one_aa_meta(
+    seq_data: &[u8],
+    meta: &mut SeqMeta,
+    cached: Option<crate::word_cache::CachedWords<'_>>,
+    db: &[Sequence],
+    table: &WordTable,
+    delta: Option<&crate::delta_table::SmallWordTable>,
+    param: &mut WorkingParam,
+    buf: &mut WorkingBuffer,
+    g: Globals,
+) -> i32 {
     let options = g.options;
-    // COMPAT: upstream copies the three cutoffs into locals and feeds them to
-    // `update_aax_cutoff` at the bottom of the candidate loop, but then calls
-    // `ComputeRequiredBases`, which reads `param`'s own fields. The locals are therefore
-    // write-only and the `-g 1` cutoff tightening has no effect. Reproduced as written.
     let mut aa1_cutoff = param.aa1_cutoff;
     let mut aa2_cutoff = param.aas_cutoff;
     let mut aan_cutoff = param.aan_cutoff;
 
-    let len = seq.size;
+    let len = meta.size;
     let mut flag = 0;
     let frag_size = options.frag_size;
 
     let naa = options.naa;
     let s = table.sequences.len();
+    buf.ensure_table_cap(s + 2);
     let mut len_eff = len;
 
     if s != 0 {
-        let mut min = db[table.sequences[s - 1]].size;
+        let mut min = table.rep_len[s - 1];
         if min < len {
             if len as f64 * options.diff_cutoff2 > min as f64 {
                 min = cvt_int(len as f64 * options.diff_cutoff2);
@@ -5465,57 +5734,136 @@ pub fn check_one_aa(
         }
     }
 
-    //liwz 2016 01, seq is too short for the shortest (longer) seq in word_table to satisfy -aL option
-    //longer seqeunce * -aL -band_width
     if s != 0 {
-        let min = db[table.sequences[s - 1]].size;
+        let min = table.rep_len[s - 1];
         let min_red = cvt_int(min as f64 * options.long_coverage - options.band_width as f64);
         if len < min_red {
-            return 0; // return flag=0
+            return 0;
         }
     }
 
     param.control_short_coverage(len_eff, options);
     param.compute_required_bases(options.naa, 2, options);
 
-    buf.encode_words(seq, options.naa, false, g.naa);
-
-    // if minimal alignment length > len, return
-    // I can not return earlier, because I need to calc the word_encodes etc
-    if options.min_control > len {
-        return 0; // return flag=0
+    if frag_size == 0 {
+        if cached.is_none() {
+            encode_slice_dense(seq_data, len, options.naa, false, g.naa, buf);
+        }
+    } else {
+        encode_slice_legacy(seq_data, len, options.naa, false, g.naa, buf);
     }
 
-    // lookup_aan
+    if options.min_control > len {
+        return 0;
+    }
+
     let aan_no = len - options.naa + 1;
-    {
-        let look_counts = &mut buf.look_counts;
-        let index_mapping = &mut buf.index_mapping;
-        if frag_size == 0 {
-            table.count_words_direct(
+    let len_upper_bound = param.len_upper_bound;
+    let len_lower_bound = param.len_lower_bound;
+    if frag_size == 0 {
+        let lo_rep = table.rep_len.partition_point(|&l| l > len_upper_bound) as i32;
+        let hi_rep = if options.has_2d {
+            table.rep_len.partition_point(|&l| l >= len_lower_bound) as i32
+        } else {
+            s as i32
+        };
+        if lo_rep >= hi_rep {
+            return 0;
+        }
+        if let Some(ref cw) = cached {
+            if !cw.has_escape {
+                if let Some(dt) = delta {
+                    dt.count_words_packed(
+                        cw.packed,
+                        cw.cnt_bits,
+                        0,
+                        aan_no,
+                        lo_rep,
+                        hi_rep,
+                        &mut buf.look_counts,
+                        &mut buf.direct_counts,
+                        &mut buf.index_mapping,
+                        param.required_aan,
+                    );
+                } else {
+                    table.count_words_direct_packed(
+                        cw.packed,
+                        cw.cnt_bits,
+                        0,
+                        aan_no,
+                        lo_rep,
+                        hi_rep,
+                        &mut buf.look_counts,
+                        &mut buf.direct_counts,
+                        &mut buf.index_mapping,
+                        param.required_aan,
+                    );
+                }
+            } else {
+                unpack_cached_to_dense(cw, &mut buf.unique_words, &mut buf.unique_counts);
+                if let Some(dt) = delta {
+                    dt.count_words_dense(
+                        &buf.unique_words,
+                        &buf.unique_counts,
+                        aan_no,
+                        lo_rep,
+                        hi_rep,
+                        &mut buf.look_counts,
+                        &mut buf.direct_counts,
+                        &mut buf.index_mapping,
+                        param.required_aan,
+                    );
+                } else {
+                    table.count_words_direct_dense(
+                        &buf.unique_words,
+                        &buf.unique_counts,
+                        aan_no,
+                        lo_rep,
+                        hi_rep,
+                        &mut buf.look_counts,
+                        &mut buf.direct_counts,
+                        &mut buf.index_mapping,
+                        param.required_aan,
+                    );
+                }
+            }
+        } else if let Some(dt) = delta {
+            dt.count_words_dense(
+                &buf.unique_words,
+                &buf.unique_counts,
                 aan_no,
-                &buf.word_encodes,
-                &buf.word_encodes_no,
-                look_counts,
-                index_mapping,
+                lo_rep,
+                hi_rep,
+                &mut buf.look_counts,
+                &mut buf.direct_counts,
+                &mut buf.index_mapping,
                 param.required_aan,
             );
         } else {
-            table.count_words(
+            table.count_words_direct_dense(
+                &buf.unique_words,
+                &buf.unique_counts,
                 aan_no,
-                &buf.word_encodes,
-                &buf.word_encodes_no,
-                look_counts,
-                index_mapping,
-                false,
+                lo_rep,
+                hi_rep,
+                &mut buf.look_counts,
+                &mut buf.direct_counts,
+                &mut buf.index_mapping,
                 param.required_aan,
             );
         }
+    } else {
+        table.count_words(
+            aan_no,
+            &buf.word_encodes,
+            &buf.word_encodes_no,
+            &mut buf.look_counts,
+            &mut buf.index_mapping,
+            false,
+            param.required_aan,
+        );
     }
 
-    // contained_in_old_lib()
-    let len_upper_bound = param.len_upper_bound;
-    let len_lower_bound = param.len_lower_bound;
     let mut band_left = 0;
     let mut band_right = 0;
     let mut best_score = 0;
@@ -5535,25 +5883,17 @@ pub fn check_one_aa(
     let mut ic_pos = 0usize;
     while buf.look_counts.items[ic_pos].count != 0 {
         let ic = buf.look_counts.items[ic_pos];
-        if frag_size == 0 {
-            buf.index_mapping[ic.index as usize] = 0;
-            if ic.count < param.required_aan {
+        let rep_idx = table.sequences[ic.index as usize];
+        let len2 = table.rep_len[ic.index as usize];
+        if frag_size != 0 {
+            if len2 > len_upper_bound {
                 ic_pos += 1;
                 continue;
             }
-        }
-
-        let rep_idx = table.sequences[ic.index as usize];
-        let len2 = db[rep_idx].size;
-        if len2 > len_upper_bound {
-            ic_pos += 1;
-            continue;
-        }
-        if options.has_2d && len2 < len_lower_bound {
-            ic_pos += 1;
-            continue;
-        }
-        if frag_size != 0 {
+            if options.has_2d && len2 < len_lower_bound {
+                ic_pos += 1;
+                continue;
+            }
             let ims = ic.index as usize;
             let k = (len2 - naa) / frag_size + 1;
             let mut sum = 0;
@@ -5586,10 +5926,7 @@ pub fn check_one_aa(
         param.control_long_coverage(len2, options);
 
         if has_aa2 == 0 {
-            // calculate AAP array
-            let seqi = std::mem::take(&mut seq.data);
-            buf.compute_aap(&seqi, seq.size, g.naa);
-            seq.data = seqi;
+            buf.compute_aap(seq_data, len, g.naa);
             has_aa2 = 1;
         }
 
@@ -5598,9 +5935,15 @@ pub fn check_one_aa(
         } else {
             len + len2 - 2
         };
-        diag_test_aapn(
+        let cached_aa = if frag_size == 0 {
+            table.diag_cache.get_aa(ic.index as usize)
+        } else {
+            None
+        };
+        diag_test_aapn_cached(
             g.naa.naa1(),
             &db[rep_idx].data,
+            cached_aa,
             len,
             len2,
             buf,
@@ -5617,9 +5960,8 @@ pub fn check_one_aa(
             continue;
         }
 
-        // The two arms of the upstream `if (options.print || aln_cover_flag)` are identical.
         let rc = local_band_align(
-            &seq.data,
+            seq_data,
             &db[rep_idx].data,
             len,
             len2,
@@ -5658,19 +6000,19 @@ pub fn check_one_aa(
                 ic_pos += 1;
                 continue;
             }
-            if distance >= seq.distance {
+            if distance >= meta.distance {
                 ic_pos += 1;
                 continue;
-            } // existing distance
+            }
         } else {
             if (tiden_pc as f64) < options.cluster_thd {
                 ic_pos += 1;
                 continue;
             }
-            if tiden_pc <= seq.identity {
+            if tiden_pc <= meta.identity {
                 ic_pos += 1;
                 continue;
-            } // existing iden_no
+            }
         }
         if param.aln_cover_flag != 0 {
             if talign_info[3] - talign_info[2] + 1 < param.min_aln_len_l {
@@ -5683,16 +6025,16 @@ pub fn check_one_aa(
             }
         }
         if options.has_2d {
-            seq.state |= IS_REDUNDANT;
+            meta.state |= IS_REDUNDANT;
         }
         flag = 1;
-        seq.identity = tiden_pc;
-        seq.cluster_id = db[rep_idx].cluster_id;
-        seq.distance = distance;
-        seq.coverage[0] = talign_info[0] + 1;
-        seq.coverage[1] = talign_info[1] + 1;
-        seq.coverage[2] = talign_info[2] + 1;
-        seq.coverage[3] = talign_info[3] + 1;
+        meta.identity = tiden_pc;
+        meta.cluster_id = table.rep_cid[ic.index as usize];
+        meta.distance = distance;
+        meta.coverage[0] = talign_info[0] + 1;
+        meta.coverage[1] = talign_info[1] + 1;
+        meta.coverage[2] = talign_info[2] + 1;
+        meta.coverage[3] = talign_info[3] + 1;
         if !options.cluster_best {
             break;
         }
@@ -5711,20 +6053,13 @@ pub fn check_one_aa(
     }
     if frag_size != 0 {
         ic_pos = 0;
-    }
-    while buf.look_counts.items[ic_pos].count != 0 {
-        let idx = buf.look_counts.items[ic_pos].index as usize;
-        buf.index_mapping[idx] = 0;
-        ic_pos += 1;
-    }
-    buf.look_counts.size = 0;
-    if flag == 1 {
-        // if similar to old one delete it
-        if !options.cluster_best {
-            seq.clear();
-            seq.state |= IS_REDUNDANT;
+        while buf.look_counts.items[ic_pos].count != 0 {
+            let idx = buf.look_counts.items[ic_pos].index as usize;
+            buf.index_mapping[idx] = 0;
+            ic_pos += 1;
         }
     }
+    buf.look_counts.size = 0;
     flag
 }
 
@@ -5737,13 +6072,42 @@ pub fn check_one_est(
     buf: &mut WorkingBuffer,
     g: Globals,
 ) -> i32 {
+    let mut meta = SeqMeta::from_seq(seq);
+    let flag = check_one_est_meta(&seq.data, &mut meta, None, db, table, None, param, buf, g);
+    meta.write_to(seq);
+    if flag == 1 || flag == -1 {
+        if !g.options.cluster_best {
+            seq.clear();
+            seq.state |= IS_REDUNDANT;
+        }
+        if flag == -1 {
+            seq.state |= IS_MINUS_STRAND;
+        } else {
+            seq.state &= !IS_MINUS_STRAND;
+        }
+    }
+    flag
+}
+
+fn check_one_est_meta(
+    seq_data: &[u8],
+    meta: &mut SeqMeta,
+    cached: Option<crate::word_cache::CachedWords<'_>>,
+    db: &[Sequence],
+    table: &WordTable,
+    delta: Option<&crate::delta_table::SmallWordTable>,
+    param: &mut WorkingParam,
+    buf: &mut WorkingBuffer,
+    g: Globals,
+) -> i32 {
     let options = g.options;
-    let len = seq.size;
+    let len = meta.size;
     let mut flag = 0;
     let s = table.sequences.len();
+    buf.ensure_table_cap(s + 2);
     let mut len_eff = len;
     if s != 0 {
-        let mut min = db[table.sequences[s - 1]].size;
+        let mut min = table.rep_len[s - 1];
         if min < len {
             if len as f64 * options.diff_cutoff2 > min as f64 {
                 min = cvt_int(len as f64 * options.diff_cutoff2);
@@ -5755,19 +6119,21 @@ pub fn check_one_est(
         }
     }
 
-    //liwz 2016 01, seq is too short for the shortest (longer) seq in word_table to satisfy -aL option
-    //longer seqeunce * -aL -band_width
     if s != 0 {
-        let min = db[table.sequences[s - 1]].size;
+        let min = table.rep_len[s - 1];
         let min_red = cvt_int(min as f64 * options.long_coverage - options.band_width as f64);
         if len < min_red {
-            return 0; // return flag=0
+            return 0;
         }
     }
 
     param.control_short_coverage(len_eff, options);
     param.compute_required_bases(options.naa, 4, options);
-    let skip = buf.encode_words(seq, options.naa, true, g.naa);
+    let skip = if let Some(ref cw) = cached {
+        cw.skip
+    } else {
+        encode_slice_dense(seq_data, len, options.naa, true, g.naa, buf)
+    };
     param.required_aan -= skip;
     param.required_aas -= skip;
     param.required_aa1 -= skip;
@@ -5781,17 +6147,25 @@ pub fn check_one_est(
         param.required_aa1 = 1;
     }
 
-    // if minimal alignment length > len, return
-    // I can not return earlier, because I need to calc the word_encodes etc
     if options.min_control > len {
-        return 0; // return flag=0
+        return 0;
     }
 
     let aan_no = len - options.naa + 1;
+    let total_valid = aan_no - skip;
 
-    // contained_in_old_lib()
     let len_upper_bound = param.len_upper_bound;
     let len_lower_bound = param.len_lower_bound;
+    let lo_rep = table.rep_len.partition_point(|&l| l > len_upper_bound) as i32;
+    let base_hi_rep = if options.has_2d {
+        table.rep_len.partition_point(|&l| l >= len_lower_bound) as i32
+    } else {
+        s as i32
+    };
+    if lo_rep >= base_hi_rep || total_valid < param.required_aan {
+        return 0;
+    }
+
     let mut band_left = 0;
     let mut band_right = 0;
     let mut best_score = 0;
@@ -5802,76 +6176,144 @@ pub fn check_one_est(
     let mut distance = 0.0f32;
     let mut talign_info = [0i32; 5];
 
-    // `seqi` in the C++: the forward sequence for `comp == 0`, its reverse complement for
-    // `comp == 1`. Both buffers are moved out of their owners so that `buf` and `seq` stay
-    // independently mutable while a strand is borrowed.
-    let seq_data: Vec<u8> = std::mem::take(&mut seq.data);
     let mut seqi_comp: Vec<u8> = std::mem::take(&mut buf.seqi_comp);
 
+    // If cached words have escape entries (rare homopolymer), unpack once into dense buffers.
+    let use_packed = match &cached {
+        Some(cw) if !cw.has_escape => true,
+        Some(cw) => {
+            unpack_cached_to_dense(cw, &mut buf.unique_words, &mut buf.unique_counts);
+            false
+        }
+        None => false,
+    };
+
     for comp in 0..2 {
+        let mut hi_rep = base_hi_rep;
         if comp != 0 {
-            for j0 in 0..aan_no as usize {
-                let j = buf.word_encodes[j0];
-                if j < 0 {
-                    buf.aan_list_comp[j0] = j;
-                } else {
-                    buf.aan_list_comp[j0] = g.comp_aan_idx[j as usize];
+            if !options.cluster_best && flag != 0 {
+                if meta.cluster_id == 0 {
+                    break;
+                }
+                let cid_hi = table.rep_cid.partition_point(|&cid| cid < meta.cluster_id) as i32;
+                if cid_hi < hi_rep {
+                    hi_rep = cid_hi;
+                }
+                if lo_rep >= hi_rep {
+                    break;
                 }
             }
-            make_comp_iseq(len as usize, &mut seqi_comp, &seq_data);
         }
-        let seqi: &[u8] = if comp == 0 { &seq_data } else { &seqi_comp };
-        let mut has_aas = 0;
 
-        {
-            let look_counts = &mut buf.look_counts;
-            let index_mapping = &mut buf.index_mapping;
-            if comp != 0 {
-                table.count_words_direct_est(
-                    aan_no,
-                    &buf.aan_list_comp,
-                    &buf.word_encodes_no,
-                    look_counts,
-                    index_mapping,
+        if use_packed {
+            let cw = cached.as_ref().unwrap();
+            if let Some(dt) = delta {
+                dt.count_words_packed(
+                    cw.packed,
+                    cw.cnt_bits,
+                    if comp != 0 { options.naa as u32 } else { 0 },
+                    total_valid,
+                    lo_rep,
+                    hi_rep,
+                    &mut buf.look_counts,
+                    &mut buf.direct_counts,
+                    &mut buf.index_mapping,
                     param.required_aan,
                 );
             } else {
-                table.count_words_direct_est(
-                    aan_no,
-                    &buf.word_encodes,
-                    &buf.word_encodes_no,
-                    look_counts,
-                    index_mapping,
+                table.count_words_direct_packed(
+                    cw.packed,
+                    cw.cnt_bits,
+                    if comp != 0 { options.naa as u32 } else { 0 },
+                    total_valid,
+                    lo_rep,
+                    hi_rep,
+                    &mut buf.look_counts,
+                    &mut buf.direct_counts,
+                    &mut buf.index_mapping,
                     param.required_aan,
                 );
             }
+        } else if comp != 0 {
+            let naa_u = options.naa as u32;
+            buf.unique_words_comp.clear();
+            for &w in &buf.unique_words {
+                buf.unique_words_comp
+                    .push(revcomp_kmer(w as u32, naa_u) as i32);
+            }
+            if let Some(dt) = delta {
+                dt.count_words_dense(
+                    &buf.unique_words_comp,
+                    &buf.unique_counts,
+                    total_valid,
+                    lo_rep,
+                    hi_rep,
+                    &mut buf.look_counts,
+                    &mut buf.direct_counts,
+                    &mut buf.index_mapping,
+                    param.required_aan,
+                );
+            } else {
+                table.count_words_direct_dense(
+                    &buf.unique_words_comp,
+                    &buf.unique_counts,
+                    total_valid,
+                    lo_rep,
+                    hi_rep,
+                    &mut buf.look_counts,
+                    &mut buf.direct_counts,
+                    &mut buf.index_mapping,
+                    param.required_aan,
+                );
+            }
+        } else if let Some(dt) = delta {
+            dt.count_words_dense(
+                &buf.unique_words,
+                &buf.unique_counts,
+                total_valid,
+                lo_rep,
+                hi_rep,
+                &mut buf.look_counts,
+                &mut buf.direct_counts,
+                &mut buf.index_mapping,
+                param.required_aan,
+            );
+        } else {
+            table.count_words_direct_dense(
+                &buf.unique_words,
+                &buf.unique_counts,
+                total_valid,
+                lo_rep,
+                hi_rep,
+                &mut buf.look_counts,
+                &mut buf.direct_counts,
+                &mut buf.index_mapping,
+                param.required_aan,
+            );
         }
+
+        if buf.look_counts.size == 0 {
+            if options.option_r == 0 {
+                break;
+            }
+            continue;
+        }
+        if comp != 0 {
+            make_comp_iseq(len as usize, &mut seqi_comp, seq_data);
+        }
+        let seqi: &[u8] = if comp == 0 { seq_data } else { &seqi_comp };
+        let mut has_aas = 0;
 
         let mut ic_pos = 0usize;
         while buf.look_counts.items[ic_pos].count != 0 {
             let ic = buf.look_counts.items[ic_pos];
-            buf.index_mapping[ic.index as usize] = 0;
-            if ic.count < param.required_aan {
-                ic_pos += 1;
-                continue;
-            }
             let rep_idx = table.sequences[ic.index as usize];
-
-            let len2 = db[rep_idx].size;
-            if len2 > len_upper_bound {
-                ic_pos += 1;
-                continue;
-            }
-            if options.has_2d && len2 < len_lower_bound {
-                ic_pos += 1;
-                continue;
-            }
+            let len2 = table.rep_len[ic.index as usize];
 
             param.control_long_coverage(len2, options);
 
             if has_aas == 0 {
-                // calculate AAP array
-                buf.compute_aap2(seqi, seq.size, g.naa);
+                buf.compute_aap2_opt(seqi, len, g.naa, options.cluster_thd >= 0.85);
                 has_aas = 1;
             }
 
@@ -5880,9 +6322,11 @@ pub fn check_one_est(
             } else {
                 len + len2 - 2
             };
-            diag_test_aapn_est(
+            diag_test_aapn_est_cached(
                 g.naa.naa1(),
                 &db[rep_idx].data,
+                table.diag_cache.get_est(ic.index as usize),
+                table.diag_cache.get_est_bp(ic.index as usize),
                 len,
                 len2,
                 buf,
@@ -5892,6 +6336,7 @@ pub fn check_one_est(
                 &mut band_center,
                 &mut band_right,
                 param.required_aa1,
+                param.required_aas,
                 options,
             );
             if best_sum < param.required_aas {
@@ -5917,7 +6362,6 @@ pub fn check_one_est(
                 options,
             );
             if (options.print != 0 || param.aln_cover_flag != 0) && comp != 0 {
-                //return overlap region
                 talign_info[0] = len - talign_info[0] - 1;
                 talign_info[1] = len - talign_info[1] - 1;
             }
@@ -5933,15 +6377,15 @@ pub fn check_one_est(
                 if talign_info[2] != talign_info[0] {
                     ic_pos += 1;
                     continue;
-                } // same start
+                }
                 if talign_info[0] > 1 {
                     ic_pos += 1;
                     continue;
-                } // one mismatch allowed at beginning
+                }
                 if (len - talign_info[1]) > 2 {
                     ic_pos += 1;
                     continue;
-                } // one mismatch allowed at end
+                }
             }
 
             let mut lens = len;
@@ -5959,19 +6403,19 @@ pub fn check_one_est(
                     ic_pos += 1;
                     continue;
                 }
-                if options.cluster_best && distance >= seq.distance {
+                if options.cluster_best && distance >= meta.distance {
                     ic_pos += 1;
                     continue;
-                } // existing distance
+                }
             } else {
                 if (tiden_pc as f64) < options.cluster_thd {
                     ic_pos += 1;
                     continue;
                 }
-                if options.cluster_best && tiden_pc < seq.identity {
+                if options.cluster_best && tiden_pc < meta.identity {
                     ic_pos += 1;
                     continue;
-                } // existing iden_no
+                }
             }
             if param.aln_cover_flag != 0 {
                 if talign_info[3] - talign_info[2] + 1 < param.min_aln_len_l {
@@ -5988,33 +6432,29 @@ pub fn check_one_est(
                     continue;
                 }
             }
+            let rep_cid = table.rep_cid[ic.index as usize];
             if options.cluster_best
-                && (tiden_pc - seq.identity).abs() < 1e-9
-                && db[rep_idx].cluster_id >= seq.cluster_id
+                && (tiden_pc - meta.identity).abs() < 1e-9
+                && rep_cid >= meta.cluster_id
             {
                 ic_pos += 1;
                 continue;
             }
-            if !options.cluster_best && flag != 0 && db[rep_idx].cluster_id >= seq.cluster_id {
+            if !options.cluster_best && flag != 0 && rep_cid >= meta.cluster_id {
                 ic_pos += 1;
                 continue;
             }
             flag = if comp != 0 { -1 } else { 1 };
-            seq.identity = tiden_pc;
-            seq.distance = distance;
-            seq.cluster_id = db[rep_idx].cluster_id;
-            seq.coverage[0] = talign_info[0] + 1;
-            seq.coverage[1] = talign_info[1] + 1;
-            seq.coverage[2] = talign_info[2] + 1;
-            seq.coverage[3] = talign_info[3] + 1;
+            meta.identity = tiden_pc;
+            meta.distance = distance;
+            meta.cluster_id = rep_cid;
+            meta.coverage[0] = talign_info[0] + 1;
+            meta.coverage[1] = talign_info[1] + 1;
+            meta.coverage[2] = talign_info[2] + 1;
+            meta.coverage[3] = talign_info[3] + 1;
             if !options.cluster_best {
                 break;
             }
-            ic_pos += 1;
-        }
-        while buf.look_counts.items[ic_pos].count != 0 {
-            let idx = buf.look_counts.items[ic_pos].index as usize;
-            buf.index_mapping[idx] = 0;
             ic_pos += 1;
         }
         buf.look_counts.size = 0;
@@ -6023,21 +6463,149 @@ pub fn check_one_est(
         }
     }
     buf.seqi_comp = seqi_comp;
-    seq.data = seq_data;
+    flag
+}
 
-    if flag == 1 || flag == -1 {
-        // if similar to old one delete it
-        if !options.cluster_best {
-            seq.clear();
-            seq.state |= IS_REDUNDANT;
+#[inline]
+fn encode_slice_dense(
+    seqi: &[u8],
+    len: i32,
+    naa: i32,
+    est: bool,
+    naa_tab: &Naa,
+    buf: &mut WorkingBuffer,
+) -> i32 {
+    let len_u = len as usize;
+    let naa_u = naa as usize;
+    if len_u < naa_u {
+        buf.unique_words.clear();
+        buf.unique_counts.clear();
+        buf.last_skip = 0;
+        return 0;
+    }
+    let aan_no = len_u - naa_u + 1;
+    let raw = &mut buf.word_encodes;
+    let valid_len: usize;
+    let skip: i32;
+
+    if est {
+        let mask: u32 = (1u32 << (2 * naa_u)) - 1;
+        let mut code: u32 = 0;
+        let mut valid_run: usize = 0;
+        let mut out = 0usize;
+        for &b in &seqi[..len_u] {
+            if b < 4 {
+                code = ((code << 2) | (b as u32)) & mask;
+                valid_run += 1;
+                if valid_run >= naa_u {
+                    unsafe { *raw.get_unchecked_mut(out) = code as i32 };
+                    out += 1;
+                }
+            } else {
+                valid_run = 0;
+            }
         }
-        if flag == -1 {
-            seq.state |= IS_MINUS_STRAND;
+        valid_len = out;
+        skip = (aan_no - out) as i32;
+    } else {
+        let base = naa_tab.naan_array[1];
+        let high_pow = naa_tab.naan_array[naa_u - 1];
+        let mut code: i32 = 0;
+        for k in 0..naa_u {
+            code = code
+                .wrapping_mul(base)
+                .wrapping_add(unsafe { *seqi.get_unchecked(k) } as i32);
+        }
+        unsafe { *raw.get_unchecked_mut(0) = code };
+        for j in 1..aan_no {
+            let out_c = unsafe { *seqi.get_unchecked(j - 1) } as i32;
+            let in_c = unsafe { *seqi.get_unchecked(j + naa_u - 1) } as i32;
+            code = code
+                .wrapping_sub(out_c.wrapping_mul(high_pow))
+                .wrapping_mul(base)
+                .wrapping_add(in_c);
+            unsafe { *raw.get_unchecked_mut(j) = code };
+        }
+        valid_len = aan_no;
+        skip = 0;
+    }
+
+    buf.unique_words.clear();
+    buf.unique_counts.clear();
+    buf.last_skip = skip;
+    if valid_len == 0 {
+        return skip;
+    }
+    let slice = &mut raw[..valid_len];
+    slice.sort_unstable();
+
+    let mut prev = slice[0];
+    let mut cnt = 1u32;
+    for &w in &slice[1..] {
+        if w == prev {
+            cnt += 1;
         } else {
-            seq.state &= !IS_MINUS_STRAND;
+            buf.unique_words.push(prev);
+            buf.unique_counts.push(cnt);
+            prev = w;
+            cnt = 1;
         }
     }
-    flag
+    buf.unique_words.push(prev);
+    buf.unique_counts.push(cnt);
+    skip
+}
+
+#[inline]
+fn encode_slice_legacy(
+    seqi: &[u8],
+    len: i32,
+    naa: i32,
+    est: bool,
+    naa_tab: &Naa,
+    buf: &mut WorkingBuffer,
+) -> i32 {
+    let aan_no = len - naa + 1;
+    let mut skip = 0;
+    for j in 0..aan_no as usize {
+        let word = &seqi[j..];
+        let mut encode = 0i32;
+        let mut k1 = naa - 1;
+        for k in 0..naa as usize {
+            encode = encode
+                .wrapping_add((word[k] as i32).wrapping_mul(naa_tab.naan_array[k1 as usize]));
+            k1 -= 1;
+        }
+        buf.word_encodes[j] = encode;
+        buf.word_encodes_backup[j] = encode;
+    }
+    if est {
+        for j in 0..len as usize {
+            if seqi[j] >= 4 {
+                let i0 = (j as i32 - naa + 1).max(0);
+                let i1 = (j as i32).min(aan_no - 1);
+                for i in i0..=i1 {
+                    buf.word_encodes[i as usize] = -1;
+                }
+            }
+        }
+        for j in 0..aan_no as usize {
+            skip += (buf.word_encodes[j] == -1) as i32;
+        }
+    }
+    buf.word_encodes[..aan_no as usize].sort_unstable();
+    for j in 0..aan_no as usize {
+        buf.word_encodes_no[j] = 1;
+    }
+    let mut j = aan_no - 1;
+    while j > 0 {
+        if buf.word_encodes[j as usize] == buf.word_encodes[(j - 1) as usize] {
+            buf.word_encodes_no[(j - 1) as usize] += buf.word_encodes_no[j as usize];
+            buf.word_encodes_no[j as usize] = 0;
+        }
+        j -= 1;
+    }
+    skip
 }
 
 /// A `&mut [Sequence]` that hands out one element at a time to whichever worker claims
@@ -6268,14 +6836,249 @@ fn fmt_g(x: f32) -> String {
 
 /// `SequenceDB::DoClustering`
 impl SequenceDB {
+    #[inline]
+    fn hits_min_red(table: &WordTable, len: i32, options: &Options) -> bool {
+        if let Some(&min) = table.rep_len.last() {
+            let min_red = cvt_int(min as f64 * options.long_coverage - options.band_width as f64);
+            len < min_red
+        } else {
+            false
+        }
+    }
+
+    /// Helper for inserting a single sequence into `word_table`.
+    #[inline]
+    fn insert_rep_into_table(
+        seq_idx: usize,
+        seq: &Sequence,
+        word_table: &mut WordTable,
+        word_cache: Option<&crate::word_cache::SeqWordCache>,
+        buf: &WorkingBuffer,
+        options: &Options,
+        naa1: i32,
+    ) {
+        let wt_idx = word_table.sequences.len() as i32;
+        if let Some(wc) = word_cache {
+            let cw = wc.get(seq_idx);
+            word_table.add_word_counts_packed(cw.packed, cw.cnt_bits, wt_idx);
+        } else {
+            word_table.add_word_counts_dense(&buf.unique_words, &buf.unique_counts, wt_idx);
+        }
+        word_table.push_rep_meta(
+            seq_idx,
+            seq,
+            options.is_est,
+            options.cluster_thd,
+            naa1,
+        );
+    }
+
+    /// Insert a representative whose `check_one` returned early via `len < min_red`.
+    /// COMPAT: upstream CD-HIT does not overwrite `WorkingBuffer`'s k-mer arrays on the
+    /// `len < min_red` early return, so `ClusterOne` inserts the prefix `0..aan_no` of the
+    /// previously encoded sequence's sorted k-mer buffer into `word_table`.
+    fn insert_stale_rep_into_table(
+        seq_idx: usize,
+        prev_idx: usize,
+        aan_no: i32,
+        sequences: &[Sequence],
+        word_table: &mut WordTable,
+        word_cache: Option<&crate::word_cache::SeqWordCache>,
+        buf: &mut WorkingBuffer,
+        buf_holds_prev: bool,
+        options: &Options,
+        naa_tab: &Naa,
+    ) {
+        let wt_idx = word_table.sequences.len() as i32;
+        if let Some(wc) = word_cache {
+            let cw = wc.get(prev_idx);
+            word_table.add_word_counts_packed_prefix(
+                cw.packed,
+                cw.cnt_bits,
+                cw.skip,
+                aan_no,
+                wt_idx,
+            );
+        } else {
+            if !buf_holds_prev {
+                let prev = &sequences[prev_idx];
+                encode_slice_dense(
+                    &prev.data,
+                    prev.size,
+                    options.naa,
+                    options.is_est,
+                    naa_tab,
+                    buf,
+                );
+            }
+            word_table.add_word_counts_dense_prefix(
+                &buf.unique_words,
+                &buf.unique_counts,
+                buf.last_skip,
+                aan_no,
+                wt_idx,
+            );
+        }
+        word_table.push_rep_meta(
+            seq_idx,
+            &sequences[seq_idx],
+            options.is_est,
+            options.cluster_thd,
+            naa_tab.naa1(),
+        );
+    }
+
+    /// Serial `cluster_one` variant that uses `SeqWordCache` when available.
+    #[allow(clippy::too_many_arguments)]
+    fn cluster_one_cached(
+        &mut self,
+        id: i32,
+        table: &mut WordTable,
+        param: &mut WorkingParam,
+        buffer: &mut WorkingBuffer,
+        g: Globals,
+        word_cache: Option<&crate::word_cache::SeqWordCache>,
+        last_encoded_idx: &mut Option<usize>,
+        buf0_encoded_idx: &mut Option<usize>,
+        deferred_clear: &mut Option<usize>,
+        defer_clear_for_stale: bool,
+    ) {
+        let options = g.options;
+        let idx = id as usize;
+        if self.sequences[idx].state & IS_REDUNDANT != 0 {
+            return;
+        }
+        let frag_size = options.frag_size;
+        let naa = options.naa;
+        let len = self.sequences[idx].size;
+        let hit_min_red = Self::hits_min_red(table, len, options);
+        if !hit_min_red {
+            if let Some(old) = deferred_clear.take() {
+                if old != idx {
+                    self.sequences[old].clear();
+                }
+            }
+            *last_encoded_idx = Some(idx);
+        }
+        let mut meta = SeqMeta::from_seq(&self.sequences[idx]);
+        let cached = word_cache.map(|wc| wc.get(idx));
+        let flag = check_one_meta(
+            &self.sequences[idx].data,
+            &mut meta,
+            cached,
+            &self.sequences,
+            table,
+            None,
+            param,
+            buffer,
+            g,
+        );
+        if !hit_min_red && frag_size == 0 && word_cache.is_none() {
+            *buf0_encoded_idx = Some(idx);
+        }
+        meta.write_to(&mut self.sequences[idx]);
+
+        if flag == 1 || flag == -1 {
+            if !options.cluster_best {
+                if defer_clear_for_stale && !hit_min_red {
+                    *deferred_clear = Some(idx);
+                } else {
+                    self.sequences[idx].clear();
+                }
+                self.sequences[idx].state |= IS_REDUNDANT;
+            }
+            if options.is_est {
+                if flag == -1 {
+                    self.sequences[idx].state |= IS_MINUS_STRAND;
+                } else {
+                    self.sequences[idx].state &= !IS_MINUS_STRAND;
+                }
+            }
+        } else if (self.sequences[idx].identity > 0.0) && options.cluster_best {
+            self.sequences[idx].state |= IS_REDUNDANT;
+            if defer_clear_for_stale && !hit_min_red {
+                *deferred_clear = Some(idx);
+            } else {
+                self.sequences[idx].clear();
+            }
+        } else {
+            let aan_no = len - naa + 1;
+            let size = self.rep_seqs.len() as i32;
+            self.rep_seqs.push(id);
+            self.sequences[idx].cluster_id = size;
+            self.sequences[idx].identity = 0.0;
+            self.sequences[idx].state |= IS_REP;
+            if frag_size != 0 {
+                let frg1 = (len - naa) / frag_size + 1;
+                let mut we = std::mem::take(&mut buffer.word_encodes_backup);
+                let mut wen = std::mem::take(&mut buffer.word_encodes_no);
+                table.add_word_counts_frag(aan_no, &mut we, &mut wen, frg1, frag_size);
+                buffer.word_encodes_backup = we;
+                buffer.word_encodes_no = wen;
+                table.push_rep_meta(
+                    idx,
+                    &self.sequences[idx],
+                    options.is_est,
+                    options.cluster_thd,
+                    g.naa.naa1(),
+                );
+                while (table.sequences.len() as i32) < table.frag_count {
+                    table.push_rep_frag_pad(idx, &self.sequences[idx]);
+                }
+            } else if hit_min_red {
+                if let Some(prev_idx) = *last_encoded_idx {
+                    let buf_holds_prev = *buf0_encoded_idx == Some(prev_idx);
+                    Self::insert_stale_rep_into_table(
+                        idx,
+                        prev_idx,
+                        aan_no,
+                        &self.sequences,
+                        table,
+                        word_cache,
+                        buffer,
+                        buf_holds_prev,
+                        options,
+                        g.naa,
+                    );
+                    if word_cache.is_none() {
+                        *buf0_encoded_idx = Some(prev_idx);
+                    }
+                } else {
+                    Self::insert_rep_into_table(
+                        idx,
+                        &self.sequences[idx],
+                        table,
+                        word_cache,
+                        buffer,
+                        options,
+                        g.naa.naa1(),
+                    );
+                }
+            } else {
+                Self::insert_rep_into_table(
+                    idx,
+                    &self.sequences[idx],
+                    table,
+                    word_cache,
+                    buffer,
+                    options,
+                    g.naa.naa1(),
+                );
+            }
+        }
+        if (id + 1) % 1000 == 0 {
+            let size = self.rep_seqs.len();
+            cdhit_print!(".");
+            let _ = std::io::stdout().flush();
+            if (id + 1) % 10000 == 0 {
+                cdhit_println!("\r..........{:9}  finished  {:9}  clusters", id + 1, size);
+            }
+        }
+    }
+
     /// Screen `sequences[from..to]` against `table`, whose representatives all live below
-    /// `from`, spreading the work over `threads` workers.
-    ///
-    /// Every sequence in the range is independent: `check_one` reads the table and the
-    /// representatives, and writes only to the sequence it was handed. The result is
-    /// therefore identical no matter how the range is distributed, which is what makes the
-    /// parallel path reproduce the single-threaded output exactly.
-    fn screen_against_table(
+    /// `from`, spreading the work over the persistent `WorkerPool` with batched cursoring.
+    fn screen_against_table_pool(
         &mut self,
         from: usize,
         to: usize,
@@ -6283,68 +7086,138 @@ impl SequenceDB {
         params: &mut [WorkingParam],
         buffers: &mut [WorkingBuffer],
         g: Globals,
-        threads: usize,
+        pool: Option<&crate::thread_pool::WorkerPool>,
+        word_cache: Option<&crate::word_cache::SeqWordCache>,
     ) {
         if from >= to {
             return;
         }
-        if threads <= 1 {
+        let options = g.options;
+
+        let Some(pool) = pool else {
             for j in from..to {
                 if self.sequences[j].state & IS_REDUNDANT != 0 {
                     continue;
                 }
-                let mut seq = std::mem::take(&mut self.sequences[j]);
-                check_one(
-                    &mut seq,
+                let mut meta = SeqMeta::from_seq(&self.sequences[j]);
+                let cached = word_cache.map(|wc| wc.get(j));
+                let flag = check_one_meta(
+                    &self.sequences[j].data,
+                    &mut meta,
+                    cached,
                     &self.sequences,
                     table,
+                    None,
                     &mut params[0],
                     &mut buffers[0],
                     g,
                 );
-                self.sequences[j] = seq;
+                meta.write_to(&mut self.sequences[j]);
+                if flag == 1 || flag == -1 {
+                    if !options.cluster_best {
+                        self.sequences[j].clear();
+                        self.sequences[j].state |= IS_REDUNDANT;
+                    }
+                    if options.is_est {
+                        if flag == -1 {
+                            self.sequences[j].state |= IS_MINUS_STRAND;
+                        } else {
+                            self.sequences[j].state &= !IS_MINUS_STRAND;
+                        }
+                    }
+                }
             }
             return;
-        }
+        };
 
         let (head, tail) = self.sequences.split_at_mut(from);
         let cells = SeqCells::new(&mut tail[..to - from]);
         let cursor = std::sync::atomic::AtomicUsize::new(0);
         let n = to - from;
         let head: &[Sequence] = head;
+        let step = if options.is_est { 4usize } else { 16usize };
 
-        std::thread::scope(|scope| {
-            for (param, buf) in params.iter_mut().zip(buffers.iter_mut()).take(threads) {
-                let cells = &cells;
-                let cursor = &cursor;
-                scope.spawn(move || loop {
-                    let k = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k >= n {
-                        break;
-                    }
-                    // SAFETY: `k < n` and each `k` is produced by `fetch_add` exactly once,
-                    // so this worker holds the only reference to element `k`.
-                    let seq = unsafe { cells.get(k) };
+        struct WorkerSlots<'a> {
+            params_ptr: *mut WorkingParam,
+            bufs_ptr: *mut WorkingBuffer,
+            _m: std::marker::PhantomData<(&'a mut [WorkingParam], &'a mut [WorkingBuffer])>,
+        }
+        unsafe impl Sync for WorkerSlots<'_> {}
+
+        struct ScreenCtx<'a> {
+            cells: SeqCells<'a>,
+            head: &'a [Sequence],
+            table: &'a WordTable,
+            slots: WorkerSlots<'a>,
+            cursor: std::sync::atomic::AtomicUsize,
+            from: usize,
+            n: usize,
+            step: usize,
+            g: Globals<'a>,
+            word_cache: Option<&'a crate::word_cache::SeqWordCache>,
+        }
+
+        let ctx = ScreenCtx {
+            cells,
+            head,
+            table,
+            slots: WorkerSlots {
+                params_ptr: params.as_mut_ptr(),
+                bufs_ptr: buffers.as_mut_ptr(),
+                _m: std::marker::PhantomData,
+            },
+            cursor,
+            from,
+            n,
+            step,
+            g,
+            word_cache,
+        };
+
+        pool.run(&ctx, |wid, c| {
+            // SAFETY: each worker owns its unique slot `wid`.
+            let param = unsafe { &mut *c.slots.params_ptr.add(wid) };
+            let buf = unsafe { &mut *c.slots.bufs_ptr.add(wid) };
+            let options = c.g.options;
+            loop {
+                let start = c
+                    .cursor
+                    .fetch_add(c.step, std::sync::atomic::Ordering::Relaxed);
+                if start >= c.n {
+                    break;
+                }
+                let end = (start + c.step).min(c.n);
+                for k in start..end {
+                    let seq = unsafe { c.cells.get(k) };
                     if seq.state & IS_REDUNDANT != 0 {
                         continue;
                     }
-                    check_one(seq, head, table, param, buf, g);
-                });
+                    let mut meta = SeqMeta::from_seq(seq);
+                    let cached = c.word_cache.map(|wc| wc.get(c.from + k));
+                    let flag = check_one_meta(
+                        &seq.data, &mut meta, cached, c.head, c.table, None, param, buf, c.g,
+                    );
+                    meta.write_to(seq);
+                    if flag == 1 || flag == -1 {
+                        if !options.cluster_best {
+                            seq.clear();
+                            seq.state |= IS_REDUNDANT;
+                        }
+                        if options.is_est {
+                            if flag == -1 {
+                                seq.state |= IS_MINUS_STRAND;
+                            } else {
+                                seq.state &= !IS_MINUS_STRAND;
+                            }
+                        }
+                    }
+                }
             }
         });
     }
 
     /// `SequenceDB::DoClustering( const Options & options )` and
     /// `SequenceDB::DoClustering( int T, const Options & options )`.
-    ///
-    /// COMPAT: upstream has two drivers. The single-threaded one is translated faithfully
-    /// below. The OpenMP one is *not* reproduced: it decides block boundaries from
-    /// `may_stop` / `self_stop` / `stop`, plain shared `int`s written and read by several
-    /// threads under nothing stronger than `#pragma omp flush`, so its output varies from
-    /// run to run at the same `-T` and differs from `-T 1`. There is no fixed behaviour to
-    /// match. Instead, `-T` here parallelises the phase that is provably order-independent
-    /// -- screening the remaining sequences against a finished word table -- so the result
-    /// is bit-identical to `-T 1` for every thread count.
     pub fn do_clustering(
         &mut self,
         options: &Options,
@@ -6381,11 +7254,6 @@ impl SequenceDB {
             );
         }
 
-        // Only the screen phase runs in parallel, and it covers the sequences *after* the
-        // current block -- which is an empty range whenever the database fits one word
-        // table, i.e. for anything under roughly 150 Mbp at the default -M. Allocating T
-        // scratch buffers up front therefore costs tens of megabytes that are never
-        // touched (measured: +64 MB at -T 40). Start with one and grow on first use.
         let mut params: Vec<WorkingParam> =
             vec![WorkingParam::new(aa1_cutoff, aas_cutoff, aan_cutoff)];
         let mut buffers: Vec<WorkingBuffer> = vec![WorkingBuffer::new(
@@ -6397,28 +7265,25 @@ impl SequenceDB {
 
         let mut word_table = WordTable::new(options.naa, self.naan);
 
+        let comp_len_compat = if options.is_est && options.option_r != 0 {
+            self.naan as usize
+        } else {
+            comp_aan_idx.len()
+        };
         let mem_need = self.minimal_memory(
             frag_no,
             buffers[0].total_bytes,
             1,
             options,
             0,
-            comp_aan_idx.len(),
+            comp_len_compat,
         );
-        // COMPAT: upstream assigns this to a local it never reads
-        // (`cdhit-common.c++:3700` / `:3822`); `ComputeTableLimits` below is what actually
-        // sets the limits. Kept because `MemoryLimit` is not otherwise called.
         let _mem_limit = memory_limit(mem_need, options);
         let mega: usize = 1000000;
         let n = self.sequences.len();
 
         let mut tabsize: usize = 0;
 
-        // COMPAT: upstream sizes the tables from `threads`, so `-T` scales the memory
-        // limits and hence the *table capacity* as well as the block boundaries. Pinning
-        // this to 1 keeps the capacity a property of `-M` alone; the T-dependent block
-        // split that makes the screen phase non-empty is applied explicitly below, from
-        // upstream's own formula.
         let mut opts = options.clone();
         opts.threads = 1;
         opts.compute_table_limits(
@@ -6435,8 +7300,117 @@ impl SequenceDB {
             comp_aan_idx,
         };
 
+        let worker_init_cap = if frag_size == 0 {
+            opts.max_sequences.min(n).min(65536)
+        } else {
+            frag_no as usize
+        };
+
+        // Unified `-M` memory budget for optional acceleration caches (`SmallWordTable`,
+        // `SeqWordCache`, `WordTable::diag_cache`): deduct baseline `mem_need`, worst-case
+        // `WordTable` arena entries, and extra worker buffers from `max_memory` without
+        // altering `opts.max_sequences`/`opts.max_entries` (which control C++ block
+        // boundaries). Each optional cache strictly enforces actual `Vec` capacities within
+        // its carved slice of the remaining headroom.
+        let mut cache_budget: Option<usize> = if options.max_memory == 0 {
+            None
+        } else {
+            let wt_est = opts
+                .max_entries
+                .min(self.total_letter.max(0) as usize)
+                .saturating_mul(8);
+            let m_diag = if options.is_est {
+                (MAX_UAA * MAX_UAA * MAX_UAA * MAX_UAA) as usize
+            } else {
+                (MAX_UAA * MAX_UAA) as usize
+            };
+            let one_worker_bytes = (worker_init_cap + 2)
+                .saturating_mul(14)
+                .saturating_add(self.max_len.saturating_mul(32))
+                .saturating_add(m_diag.saturating_mul(8));
+            let extra_workers_bytes = t.saturating_sub(1).saturating_mul(one_worker_bytes);
+            let reserved = mem_need
+                .saturating_add(wt_est)
+                .saturating_add(extra_workers_bytes);
+            Some(options.max_memory.saturating_sub(reserved))
+        };
+
+        let mut delta_table = if t > 1 && frag_size == 0 {
+            let init_cap = if options.is_est { 65536 } else { 32768 };
+            match cache_budget {
+                None => Some(crate::delta_table::SmallWordTable::new(init_cap)),
+                Some(rem) => {
+                    let dt_cap = (rem / 4).min(4 * 1024 * 1024);
+                    let dt = crate::delta_table::SmallWordTable::with_budget(init_cap, Some(dt_cap));
+                    if dt.is_some() {
+                        cache_budget = Some(rem.saturating_sub(dt_cap));
+                    }
+                    dt
+                }
+            }
+        } else {
+            None
+        };
+
+        // Pre-encode every sequence's unique (word, count) once in parallel when multi-block
+        // clustering is expected (skip on single-block `-T 1` where each sequence is encoded once).
+        let need_word_cache =
+            t > 1 || n > opts.max_sequences || (self.total_letter.max(0) as usize) > opts.max_entries;
+        let word_cache = if need_word_cache {
+            let wc = crate::word_cache::SeqWordCache::build(
+                &self.sequences,
+                self.total_letter,
+                options,
+                naa_tab,
+                t,
+                cache_budget,
+            );
+            if let (Some(ref mut rem), Some(ref built)) = (&mut cache_budget, &wc) {
+                debug_assert!(built.allocated_bytes() <= *rem);
+                *rem = rem.saturating_sub(built.allocated_bytes());
+            }
+            wc
+        } else {
+            None
+        };
+        word_table.diag_cache.set_budget(cache_budget);
+        let pool = if t > 1 {
+            Some(crate::thread_pool::WorkerPool::new(t))
+        } else {
+            None
+        };
+        let max_len = self.max_len;
+        let ensure_workers =
+            |params: &mut Vec<WorkingParam>, buffers: &mut Vec<WorkingBuffer>| {
+                while buffers.len() < t {
+                    params.push(WorkingParam::new(aa1_cutoff, aas_cutoff, aan_cutoff));
+                    buffers.push(WorkingBuffer::new(
+                        worker_init_cap,
+                        max_len,
+                        max_len,
+                        options,
+                    ));
+                }
+            };
+
+        let mut batch_ids: Vec<usize> = Vec::new();
+        let mut spec_out: Vec<(i32, SeqMeta)> = Vec::new();
+        let spec_batch_cap = if options.is_est {
+            (t * 4).clamp(32, 64)
+        } else {
+            (t * 8).clamp(64, 128)
+        };
+        let micro_chunk_k = if options.is_est { 4usize } else { spec_batch_cap };
+        let spec_warmup_reps = if options.is_est { 8usize } else { 64usize };
+        let spec_min_rem = if options.is_est { 16usize } else { 64usize };
+        let defer_clear_for_stale =
+            delta_table.is_some() && word_cache.is_none() && options.long_coverage > 0.0;
+
         let mut i = 0usize;
         while i < n {
+            let mut last_encoded_idx: Option<usize> = None;
+            let mut buf0_encoded_idx: Option<usize> = None;
+            let mut deferred_clear: Option<usize> = None;
             let redundancy = (self.rep_seqs.len() as f32 + 1.0) / (i as f32 + 1.0);
             let mut m = i;
             let mut sum: usize = 0;
@@ -6444,13 +7418,6 @@ impl SequenceDB {
             let max_seqs = opts.max_sequences;
             let mut items: usize = 0;
 
-            // find a block from i to m, so that this block can fit into a word table
-            //     ...
-            //  i  ++++++++++++++++++++++++++
-            //     ++++++++++++++++++++
-            //     ++++++++++++++++
-            //  m  +++++++++++++
-            //     ...
             while m < n && ((sum as f32 * redundancy) as usize) < max_seqs && items < max_items {
                 let seq = &self.sequences[m];
                 if seq.state & IS_REDUNDANT == 0 {
@@ -6459,42 +7426,7 @@ impl SequenceDB {
                 }
                 m += 1;
             }
-            // COMPAT: `SequenceDB::DoClustering( int T, ... )` (`cdhit-common.c++:3098`)
-            // cuts the block short once `-T` is in play:
-            //
-            //     if( (m > i + 1E4) && (m > i + (N - i) / (2+T)) ) m = i + (N - i) / (2+T);
-            //     if( m == i || m >= N ){ m = N; if( m > i + 1E3 ) m = i + (N - i) / (2+T); }
-            //
-            // Without it a database that fits one word table is a single block, the block
-            // loop clusters every sequence, and the screen phase below gets an empty range
-            // -- which is why `-T` used to be a no-op here. Splitting the block puts the
-            // bulk of the comparisons back into that phase, where they parallelise.
-            //
-            // Doing so is not free of consequence: a sequence now meets the
-            // representatives of earlier blocks in `screen_against_table` and those of its
-            // own block in `cluster_one`, instead of all of them in one `cluster_one` call.
-            // Under `-g 1` that is invisible -- `check_one` never marks a sequence
-            // redundant, it only records the best hit so far in `seq.identity` and skips
-            // any candidate that cannot beat it, so the winner is the global best whatever
-            // the block boundaries are. Under `-g 0` `check_one` stops at its first hit, so
-            // a different split can pick a different (equally valid) representative, which
-            // is exactly the sensitivity upstream's own `-T` has.
-            //
-            // The rest of upstream's parallel driver is deliberately not reproduced: its
-            // two-table pipeline (which only overlaps the serial block with the parallel
-            // screen), its `i == 0` quarter-size first block, its `remaining` carry-over,
-            // its speculative pre-screen of a block against the table being built, and the
-            // `may_stop` / `self_stop` / `stop` flags that several threads write under
-            // nothing stronger than `#pragma omp flush`. That last group is what makes
-            // upstream's output vary from run to run at the same `-T`; leaving it out costs
-            // nothing but the overlap and keeps every thread count reproducible.
             if t > 1 {
-                // `.max(i + 1)`: upstream's formula can round to a zero-length block once
-                // `2 + T` exceeds the 1000 that guards it, i.e. from `-T 999` up. The block
-                // loop would then add nothing, `word_table.size` would stay 0, `i` would
-                // not advance and the outer loop would spin forever -- upstream included.
-                // No real `-T` reaches that (it is clamped to the CPU count), but a stall
-                // is not a failure mode worth inheriting.
                 let split = (i + (n - i) / (2 + t)).max(i + 1);
                 if m > i + 10000 && m > split {
                     m = split;
@@ -6508,47 +7440,670 @@ impl SequenceDB {
             }
             cdhit_println!("\rcomparing sequences from  {:9}  to  {:9}", i, m);
             let _ = std::io::stdout().flush();
-            // `i` is upstream's outer cursor, seeded into `ks` once and then advanced so
-            // the code after the loop knows where the block ended; the bound `m` is fixed.
-            #[allow(clippy::mut_range_bound)]
-            for ks in i..m {
-                // clustering this block
-                i = ks + 1;
-                if self.sequences[ks].state & IS_REDUNDANT != 0 {
-                    continue;
+
+            if t <= 1 || frag_size != 0 || delta_table.is_none() {
+                #[allow(clippy::mut_range_bound)]
+                for ks in i..m {
+                    i = ks + 1;
+                    if self.sequences[ks].state & IS_REDUNDANT != 0 {
+                        continue;
+                    }
+                    self.cluster_one_cached(
+                        ks as i32,
+                        &mut word_table,
+                        &mut params[0],
+                        &mut buffers[0],
+                        g,
+                        word_cache.as_ref(),
+                        &mut last_encoded_idx,
+                        &mut buf0_encoded_idx,
+                        &mut deferred_clear,
+                        false,
+                    );
+                    if word_table.size >= max_items {
+                        break;
+                    }
+                    let tmax = max_seqs
+                        - if frag_size != 0 {
+                            (self.sequences[ks].size / frag_size + 1) as usize
+                        } else {
+                            0
+                        };
+                    if word_table.sequences.len() >= tmax {
+                        break;
+                    }
                 }
-                self.cluster_one(
-                    ks as i32,
-                    &mut word_table,
-                    &mut params[0],
-                    &mut buffers[0],
-                    g,
-                );
-                if word_table.size >= max_items {
-                    break;
+            } else {
+                // Deterministic speculative mini-batch + chunked parallel commit:
+                // 0 extra WordTable (reuses `word_table` with `min_rep_idx = r_prev`),
+                // parallel reconciliation of remaining batch items after each micro-chunk,
+                // 100% bit-identical to serial `cluster_one` for both `-g 0` and `-g 1`!
+                let pool_ref = pool.as_ref().unwrap();
+                let mut block_full = false;
+                while i < m && !block_full {
+                    if word_table.sequences.len() < spec_warmup_reps || (m - i) < spec_min_rem {
+                        let ks = i;
+                        i += 1;
+                        if self.sequences[ks].state & IS_REDUNDANT != 0 {
+                            continue;
+                        }
+                        self.cluster_one_cached(
+                            ks as i32,
+                            &mut word_table,
+                            &mut params[0],
+                            &mut buffers[0],
+                            g,
+                            word_cache.as_ref(),
+                            &mut last_encoded_idx,
+                            &mut buf0_encoded_idx,
+                            &mut deferred_clear,
+                            defer_clear_for_stale,
+                        );
+                        if word_table.size >= max_items || word_table.sequences.len() >= max_seqs {
+                            block_full = true;
+                        }
+                        continue;
+                    }
+
+                    batch_ids.clear();
+                    let mut scan = i;
+                    while scan < m && batch_ids.len() < spec_batch_cap {
+                        if self.sequences[scan].state & IS_REDUNDANT == 0 {
+                            batch_ids.push(scan);
+                        }
+                        scan += 1;
+                    }
+                    if batch_ids.is_empty() {
+                        i = scan;
+                        break;
+                    }
+                    if batch_ids.len() < 16 {
+                        for &ks in &batch_ids {
+                            i = ks + 1;
+                            self.cluster_one_cached(
+                                ks as i32,
+                                &mut word_table,
+                                &mut params[0],
+                                &mut buffers[0],
+                                g,
+                                word_cache.as_ref(),
+                                &mut last_encoded_idx,
+                                &mut buf0_encoded_idx,
+                                &mut deferred_clear,
+                                defer_clear_for_stale,
+                            );
+                            if word_table.size >= max_items
+                                || word_table.sequences.len() >= max_seqs
+                            {
+                                block_full = true;
+                                break;
+                            }
+                        }
+                        if !block_full {
+                            i = scan;
+                        }
+                        continue;
+                    }
+
+                    ensure_workers(&mut params, &mut buffers);
+                    let bn = batch_ids.len();
+                    spec_out.resize(
+                        bn,
+                        (
+                            0,
+                            SeqMeta {
+                                size: 0,
+                                state: 0,
+                                cluster_id: 0,
+                                identity: 0.0,
+                                distance: 2.0,
+                                coverage: [0; 4],
+                            },
+                        ),
+                    );
+
+                    // Helper closure structs for parallel wave over `batch_ids[wave_start..bn]`.
+                    struct SpecSlots<'a> {
+                        params_ptr: *mut WorkingParam,
+                        bufs_ptr: *mut WorkingBuffer,
+                        out_ptr: *mut (i32, SeqMeta),
+                        _m: std::marker::PhantomData<(
+                            &'a mut [WorkingParam],
+                            &'a mut [WorkingBuffer],
+                            &'a mut [(i32, SeqMeta)],
+                        )>,
+                    }
+                    unsafe impl Sync for SpecSlots<'_> {}
+
+                    struct SpecWaveCtx<'a> {
+                        batch_ids: &'a [usize],
+                        wave_start: usize,
+                        delta: Option<&'a crate::delta_table::SmallWordTable>,
+                        seqs: &'a [Sequence],
+                        table: &'a WordTable,
+                        slots: SpecSlots<'a>,
+                        cursor: std::sync::atomic::AtomicUsize,
+                        step: usize,
+                        g: Globals<'a>,
+                        word_cache: Option<&'a crate::word_cache::SeqWordCache>,
+                    }
+
+                    // 1. Initial parallel wave: screen `batch_ids[0..bn]` against `word_table[0..r0]`.
+                    {
+                        let spec_ctx = SpecWaveCtx {
+                            batch_ids: &batch_ids,
+                            wave_start: 0,
+                            delta: None,
+                            seqs: &self.sequences,
+                            table: &word_table,
+                            slots: SpecSlots {
+                                params_ptr: params.as_mut_ptr(),
+                                bufs_ptr: buffers.as_mut_ptr(),
+                                out_ptr: spec_out.as_mut_ptr(),
+                                _m: std::marker::PhantomData,
+                            },
+                            cursor: std::sync::atomic::AtomicUsize::new(0),
+                            step: if options.is_est { 1 } else { 4 },
+                            g,
+                            word_cache: word_cache.as_ref(),
+                        };
+
+                        pool_ref.run(&spec_ctx, |wid, c| {
+                            let param = unsafe { &mut *c.slots.params_ptr.add(wid) };
+                            let buf = unsafe { &mut *c.slots.bufs_ptr.add(wid) };
+                            let bn = c.batch_ids.len();
+                            loop {
+                                let start = c
+                                    .cursor
+                                    .fetch_add(c.step, std::sync::atomic::Ordering::Relaxed);
+                                if start >= bn {
+                                    break;
+                                }
+                                let end = (start + c.step).min(bn);
+                                for p in start..end {
+                                    let ks = c.batch_ids[p];
+                                    let seq = &c.seqs[ks];
+                                    let mut meta = SeqMeta::from_seq(seq);
+                                    let cached = c.word_cache.map(|wc| wc.get(ks));
+                                    let flag = check_one_meta(
+                                        &seq.data, &mut meta, cached, c.seqs, c.table, None, param,
+                                        buf, c.g,
+                                    );
+                                    unsafe {
+                                        *c.slots.out_ptr.add(p) = (flag, meta);
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    // 2. Micro-chunked deterministic commit + L2-resident `SmallWordTable` reconciliation!
+                    // Worker 0 participated in the speculative wave above, so `buffers[0]` no
+                    // longer necessarily holds `last_encoded_idx`.
+                    buf0_encoded_idx = None;
+                    let dt = delta_table.as_mut().unwrap();
+                    let mut committed = 0usize;
+                    let mut break_batch = false;
+                    while committed < bn && !block_full && !break_batch {
+                        let c_end = (committed + micro_chunk_k).min(bn);
+                        dt.clear();
+
+                        // Commit micro-chunk `committed..c_end` serially against at most
+                        // `micro_chunk_k - 1` newly added reps stored in L2-resident `dt`.
+                        for p in committed..c_end {
+                            let ks = batch_ids[p];
+                            i = ks + 1;
+                            let orig_meta = SeqMeta::from_seq(&self.sequences[ks]);
+                            let hit_min_red =
+                                Self::hits_min_red(&word_table, self.sequences[ks].size, options);
+                            let (final_flag, final_meta) = if hit_min_red {
+                                (0, orig_meta)
+                            } else {
+                                if let Some(old) = deferred_clear.take() {
+                                    if old != ks {
+                                        self.sequences[old].clear();
+                                    }
+                                }
+                                last_encoded_idx = Some(ks);
+                                let (spec_flag, mut fm) = spec_out[p];
+                                let mut ff = spec_flag;
+                                let cached = word_cache.as_ref().map(|wc| wc.get(ks));
+
+                                if dt.rep_count > 0 {
+                                    if spec_flag == 0 {
+                                        ff = check_one_meta(
+                                            &self.sequences[ks].data,
+                                            &mut fm,
+                                            cached,
+                                            &self.sequences,
+                                            &word_table,
+                                            Some(dt),
+                                            &mut params[0],
+                                            &mut buffers[0],
+                                            g,
+                                        );
+                                    } else if options.cluster_best && options.is_est {
+                                        let dflag = check_one_meta(
+                                            &self.sequences[ks].data,
+                                            &mut fm,
+                                            cached,
+                                            &self.sequences,
+                                            &word_table,
+                                            Some(dt),
+                                            &mut params[0],
+                                            &mut buffers[0],
+                                            g,
+                                        );
+                                        if dflag != 0 {
+                                            ff = dflag;
+                                        }
+                                    } else {
+                                        let mut tmp_meta = orig_meta;
+                                        let dflag = check_one_meta(
+                                            &self.sequences[ks].data,
+                                            &mut tmp_meta,
+                                            cached,
+                                            &self.sequences,
+                                            &word_table,
+                                            Some(dt),
+                                            &mut params[0],
+                                            &mut buffers[0],
+                                            g,
+                                        );
+                                        if dflag != 0 {
+                                            let need_full = if options.cluster_best {
+                                                if options.use_distance {
+                                                    tmp_meta.distance <= fm.distance
+                                                } else {
+                                                    tmp_meta.identity >= fm.identity
+                                                }
+                                            } else {
+                                                true
+                                            };
+                                            if need_full {
+                                                fm = orig_meta;
+                                                ff = check_one_meta(
+                                                    &self.sequences[ks].data,
+                                                    &mut fm,
+                                                    cached,
+                                                    &self.sequences,
+                                                    &word_table,
+                                                    None,
+                                                    &mut params[0],
+                                                    &mut buffers[0],
+                                                    g,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if word_cache.is_none() {
+                                        buf0_encoded_idx = Some(ks);
+                                    }
+                                }
+                                (ff, fm)
+                            };
+
+                            final_meta.write_to(&mut self.sequences[ks]);
+                            if final_flag == 1 || final_flag == -1 {
+                                if !options.cluster_best {
+                                    if defer_clear_for_stale && !hit_min_red {
+                                        deferred_clear = Some(ks);
+                                    } else {
+                                        self.sequences[ks].clear();
+                                    }
+                                    self.sequences[ks].state |= IS_REDUNDANT;
+                                }
+                                if options.is_est {
+                                    if final_flag == -1 {
+                                        self.sequences[ks].state |= IS_MINUS_STRAND;
+                                    } else {
+                                        self.sequences[ks].state &= !IS_MINUS_STRAND;
+                                    }
+                                }
+                            } else if (self.sequences[ks].identity > 0.0) && options.cluster_best {
+                                self.sequences[ks].state |= IS_REDUNDANT;
+                                if defer_clear_for_stale && !hit_min_red {
+                                    deferred_clear = Some(ks);
+                                } else {
+                                    self.sequences[ks].clear();
+                                }
+                            } else {
+                                let rep_cid = self.rep_seqs.len() as i32;
+                                self.rep_seqs.push(ks as i32);
+                                self.sequences[ks].cluster_id = rep_cid;
+                                self.sequences[ks].identity = 0.0;
+                                self.sequences[ks].state |= IS_REP;
+                                let aan_no = self.sequences[ks].size - naa + 1;
+                                let wt_idx = word_table.sequences.len() as i32;
+                                if hit_min_red {
+                                    if let Some(prev_idx) = last_encoded_idx {
+                                        Self::insert_stale_rep_into_table(
+                                            ks,
+                                            prev_idx,
+                                            aan_no,
+                                            &self.sequences,
+                                            &mut word_table,
+                                            word_cache.as_ref(),
+                                            &mut buffers[0],
+                                            buf0_encoded_idx == Some(prev_idx),
+                                            options,
+                                            naa_tab,
+                                        );
+                                        if word_cache.is_none() {
+                                            buf0_encoded_idx = Some(prev_idx);
+                                        }
+                                    } else {
+                                        if word_cache.is_none() {
+                                            encode_slice_dense(
+                                                &self.sequences[ks].data,
+                                                self.sequences[ks].size,
+                                                naa,
+                                                options.is_est,
+                                                naa_tab,
+                                                &mut buffers[0],
+                                            );
+                                            buf0_encoded_idx = Some(ks);
+                                        }
+                                        Self::insert_rep_into_table(
+                                            ks,
+                                            &self.sequences[ks],
+                                            &mut word_table,
+                                            word_cache.as_ref(),
+                                            &buffers[0],
+                                            options,
+                                            naa_tab.naa1(),
+                                        );
+                                    }
+                                    // A length cliff (`len < min_red`) drops `rep_len.last()`;
+                                    // stop this speculative batch so later items re-evaluate
+                                    // against the new table cleanly.
+                                    break_batch = true;
+                                } else {
+                                    if word_cache.is_none() && buf0_encoded_idx != Some(ks) {
+                                        encode_slice_dense(
+                                            &self.sequences[ks].data,
+                                            self.sequences[ks].size,
+                                            naa,
+                                            options.is_est,
+                                            naa_tab,
+                                            &mut buffers[0],
+                                        );
+                                        buf0_encoded_idx = Some(ks);
+                                    }
+                                    let max_words = if let Some(wc) = word_cache.as_ref() {
+                                        wc.get(ks).packed.len()
+                                    } else {
+                                        buffers[0].unique_words.len()
+                                    };
+                                    if dt.try_reserve_for_rep(max_words) {
+                                        if let Some(wc) = word_cache.as_ref() {
+                                            let cw = wc.get(ks);
+                                            dt.add_packed(cw.packed, cw.cnt_bits, wt_idx);
+                                        } else {
+                                            dt.add_dense(
+                                                &buffers[0].unique_words,
+                                                &buffers[0].unique_counts,
+                                                wt_idx,
+                                            );
+                                        }
+                                    } else {
+                                        // Adding this rep to `SmallWordTable` would exceed its
+                                        // `-M` memory budget: commit it to `word_table` and end
+                                        // this speculative batch cleanly.
+                                        break_batch = true;
+                                    }
+                                    Self::insert_rep_into_table(
+                                        ks,
+                                        &self.sequences[ks],
+                                        &mut word_table,
+                                        word_cache.as_ref(),
+                                        &buffers[0],
+                                        options,
+                                        naa_tab.naa1(),
+                                    );
+                                }
+                            }
+
+                            if (ks + 1) % 1000 == 0 {
+                                let size = self.rep_seqs.len();
+                                cdhit_print!(".");
+                                let _ = std::io::stdout().flush();
+                                if (ks + 1) % 10000 == 0 {
+                                    cdhit_println!(
+                                        "\r..........{:9}  finished  {:9}  clusters",
+                                        ks + 1,
+                                        size
+                                    );
+                                }
+                            }
+
+                            if word_table.size >= max_items
+                                || word_table.sequences.len() >= max_seqs
+                            {
+                                block_full = true;
+                                break;
+                            }
+                            if break_batch {
+                                break;
+                            }
+                        }
+
+                        committed = c_end;
+
+                        // Parallel reconciliation wave against L2-resident `dt` across all T cores!
+                        if !block_full && !break_batch && committed < bn && dt.rep_count > 0 {
+                            let rem = bn - committed;
+                            let rec_ctx = SpecWaveCtx {
+                                batch_ids: &batch_ids,
+                                wave_start: committed,
+                                delta: Some(dt),
+                                seqs: &self.sequences,
+                                table: &word_table,
+                                slots: SpecSlots {
+                                    params_ptr: params.as_mut_ptr(),
+                                    bufs_ptr: buffers.as_mut_ptr(),
+                                    out_ptr: spec_out.as_mut_ptr(),
+                                    _m: std::marker::PhantomData,
+                                },
+                                cursor: std::sync::atomic::AtomicUsize::new(0),
+                                step: if options.is_est { 1 } else { 8 },
+                                g,
+                                word_cache: word_cache.as_ref(),
+                            };
+
+                            if rem >= 8 {
+                                pool_ref.run(&rec_ctx, |wid, c| {
+                                    let param = unsafe { &mut *c.slots.params_ptr.add(wid) };
+                                    let buf = unsafe { &mut *c.slots.bufs_ptr.add(wid) };
+                                    let options = c.g.options;
+                                    let rem = c.batch_ids.len() - c.wave_start;
+                                    loop {
+                                        let start = c
+                                            .cursor
+                                            .fetch_add(c.step, std::sync::atomic::Ordering::Relaxed);
+                                        if start >= rem {
+                                            break;
+                                        }
+                                        let end = (start + c.step).min(rem);
+                                        for off in start..end {
+                                            let p = c.wave_start + off;
+                                            let ks = c.batch_ids[p];
+                                            let seq = &c.seqs[ks];
+                                            let orig_meta = SeqMeta::from_seq(seq);
+                                            let (spec_flag, mut final_meta) =
+                                                unsafe { *c.slots.out_ptr.add(p) };
+                                            let mut final_flag = spec_flag;
+                                            let cached = c.word_cache.map(|wc| wc.get(ks));
+
+                                            if spec_flag == 0 {
+                                                final_flag = check_one_meta(
+                                                    &seq.data,
+                                                    &mut final_meta,
+                                                    cached,
+                                                    c.seqs,
+                                                    c.table,
+                                                    c.delta,
+                                                    param,
+                                                    buf,
+                                                    c.g,
+                                                );
+                                            } else if options.cluster_best && options.is_est {
+                                                let dflag = check_one_meta(
+                                                    &seq.data,
+                                                    &mut final_meta,
+                                                    cached,
+                                                    c.seqs,
+                                                    c.table,
+                                                    c.delta,
+                                                    param,
+                                                    buf,
+                                                    c.g,
+                                                );
+                                                if dflag != 0 {
+                                                    final_flag = dflag;
+                                                }
+                                            } else {
+                                                let mut tmp_meta = orig_meta;
+                                                let dflag = check_one_meta(
+                                                    &seq.data,
+                                                    &mut tmp_meta,
+                                                    cached,
+                                                    c.seqs,
+                                                    c.table,
+                                                    c.delta,
+                                                    param,
+                                                    buf,
+                                                    c.g,
+                                                );
+                                                if dflag != 0 {
+                                                    let need_full = if options.cluster_best {
+                                                        if options.use_distance {
+                                                            tmp_meta.distance <= final_meta.distance
+                                                        } else {
+                                                            tmp_meta.identity >= final_meta.identity
+                                                        }
+                                                    } else {
+                                                        true
+                                                    };
+                                                    if need_full {
+                                                        final_meta = orig_meta;
+                                                        final_flag = check_one_meta(
+                                                            &seq.data,
+                                                            &mut final_meta,
+                                                            cached,
+                                                            c.seqs,
+                                                            c.table,
+                                                            None,
+                                                            param,
+                                                            buf,
+                                                            c.g,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            unsafe {
+                                                *c.slots.out_ptr.add(p) = (final_flag, final_meta);
+                                            }
+                                        }
+                                    }
+                                });
+                            } else {
+                                let param = &mut params[0];
+                                let buf = &mut buffers[0];
+                                for p in committed..bn {
+                                    let ks = batch_ids[p];
+                                    let seq = &self.sequences[ks];
+                                    let orig_meta = SeqMeta::from_seq(seq);
+                                    let (spec_flag, mut final_meta) = spec_out[p];
+                                    let mut final_flag = spec_flag;
+                                    let cached = word_cache.as_ref().map(|wc| wc.get(ks));
+                                    if spec_flag == 0 {
+                                        final_flag = check_one_meta(
+                                            &seq.data,
+                                            &mut final_meta,
+                                            cached,
+                                            &self.sequences,
+                                            &word_table,
+                                            Some(dt),
+                                            param,
+                                            buf,
+                                            g,
+                                        );
+                                    } else if options.cluster_best && options.is_est {
+                                        let dflag = check_one_meta(
+                                            &seq.data,
+                                            &mut final_meta,
+                                            cached,
+                                            &self.sequences,
+                                            &word_table,
+                                            Some(dt),
+                                            param,
+                                            buf,
+                                            g,
+                                        );
+                                        if dflag != 0 {
+                                            final_flag = dflag;
+                                        }
+                                    } else {
+                                        let mut tmp_meta = orig_meta;
+                                        let dflag = check_one_meta(
+                                            &seq.data,
+                                            &mut tmp_meta,
+                                            cached,
+                                            &self.sequences,
+                                            &word_table,
+                                            Some(dt),
+                                            param,
+                                            buf,
+                                            g,
+                                        );
+                                        if dflag != 0 {
+                                            let need_full = if options.cluster_best {
+                                                if options.use_distance {
+                                                    tmp_meta.distance <= final_meta.distance
+                                                } else {
+                                                    tmp_meta.identity >= final_meta.identity
+                                                }
+                                            } else {
+                                                true
+                                            };
+                                            if need_full {
+                                                final_meta = orig_meta;
+                                                final_flag = check_one_meta(
+                                                    &seq.data,
+                                                    &mut final_meta,
+                                                    cached,
+                                                    &self.sequences,
+                                                    &word_table,
+                                                    None,
+                                                    param,
+                                                    buf,
+                                                    g,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    spec_out[p] = (final_flag, final_meta);
+                                }
+                            }
+                            buf0_encoded_idx = None;
+                        }
+                    }
+
+                    if !block_full && !break_batch {
+                        i = scan;
+                    }
                 }
-                let tmax = max_seqs
-                    - if frag_size != 0 {
-                        (self.sequences[ks].size / frag_size + 1) as usize
-                    } else {
-                        0
-                    };
-                if word_table.sequences.len() >= tmax {
-                    break;
-                }
-            } // finishing word table from this block
+            }
+
+            if let Some(old) = deferred_clear.take() {
+                self.sequences[old].clear();
+            }
             m = i;
             if word_table.size == 0 {
                 continue;
             }
 
-            // use this word table to screen rest sequences m->N
-            //
-            // The serial loop stops at the first non-redundant `j` whose length upper bound
-            // has fallen below the shortest representative in the table. Sequences are
-            // sorted longest-first, so that bound only shrinks as `j` grows and the stopping
-            // point is a property of the input, not of the iteration -- compute it up front
-            // so the rest of the range can be screened in any order.
             let shortest_rep =
                 self.sequences[word_table.sequences[word_table.sequences.len() - 1]].size;
             let mut j_end = n;
@@ -6562,17 +8117,18 @@ impl SequenceDB {
                 }
             }
             if t > 1 && j_end > m {
-                while buffers.len() < t {
-                    params.push(WorkingParam::new(aa1_cutoff, aas_cutoff, aan_cutoff));
-                    buffers.push(WorkingBuffer::new(
-                        frag_no as usize,
-                        self.max_len,
-                        self.max_len,
-                        options,
-                    ));
-                }
+                ensure_workers(&mut params, &mut buffers);
             }
-            self.screen_against_table(m, j_end, &word_table, &mut params, &mut buffers, g, t);
+            self.screen_against_table_pool(
+                m,
+                j_end,
+                &word_table,
+                &mut params,
+                &mut buffers,
+                g,
+                pool.as_ref(),
+                word_cache.as_ref(),
+            );
 
             if word_table.size > tabsize {
                 tabsize = word_table.size;
@@ -6635,13 +8191,18 @@ impl SequenceDB {
             .map(|_| WorkingBuffer::new(n, self.max_len, self.max_len.max(other.max_len), options))
             .collect();
 
+        let comp_len_compat = if options.is_est && options.option_r != 0 {
+            self.naan as usize
+        } else {
+            comp_aan_idx.len()
+        };
         let mem_need = self.minimal_memory(
             n as i32,
             buffers[0].total_bytes,
             1,
             options,
             other.total_letter as usize + other.total_desc as usize,
-            comp_aan_idx.len(),
+            comp_len_compat,
         );
         // COMPAT: upstream assigns this to a local it never reads
         // (`cdhit-common.c++:3700` / `:3822`); `ComputeTableLimits` below is what actually
@@ -6667,6 +8228,16 @@ impl SequenceDB {
         };
 
         let mut word_table = WordTable::new(options.naa, self.naan);
+        if options.max_memory != 0 {
+            let wt_est = opts
+                .max_entries
+                .min(other.total_letter.max(0) as usize)
+                .saturating_mul(8);
+            let diag_budget = options
+                .max_memory
+                .saturating_sub(mem_need.saturating_add(wt_est));
+            word_table.diag_cache.set_budget(Some(diag_budget));
+        }
 
         let max_items = opts.max_entries;
         let max_seqs = opts.max_sequences;
@@ -6706,7 +8277,13 @@ impl SequenceDB {
                     (ks - i) as i32,
                     options.is_est,
                 );
-                word_table.sequences.push(ks);
+                word_table.push_rep_meta(
+                    ks,
+                    seq,
+                    options.is_est,
+                    options.cluster_thd,
+                    naa_tab.naa1(),
+                );
                 if (ks + 1) % 1000 == 0 {
                     cdhit_print!(".");
                     let _ = std::io::stdout().flush();
@@ -6849,6 +8426,7 @@ fn screen_2d(
     let cells = SeqCells::new(queries);
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     let total = std::sync::atomic::AtomicI32::new(0);
+    let step = if options.is_est { 4usize } else { 16usize };
     std::thread::scope(|scope| {
         for (param, buf) in params.iter_mut().zip(buffers.iter_mut()).take(threads) {
             let cells = &cells;
@@ -6858,16 +8436,19 @@ fn screen_2d(
             scope.spawn(move || {
                 let mut red = 0;
                 loop {
-                    let k = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k >= n {
+                    let start = cursor.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                    if start >= n {
                         break;
                     }
-                    // SAFETY: `k < n`, and `fetch_add` yields each `k` to one worker only.
-                    let seq = unsafe { cells.get(k) };
-                    if seq.state & IS_REDUNDANT != 0 {
-                        continue;
+                    let end = (start + step).min(n);
+                    for k in start..end {
+                        // SAFETY: `k < n`, and `fetch_add` yields each `[start, end)` to one worker only.
+                        let seq = unsafe { cells.get(k) };
+                        if seq.state & IS_REDUNDANT != 0 {
+                            continue;
+                        }
+                        red += one(seq, param, buf);
                     }
-                    red += one(seq, param, buf);
                 }
                 total.fetch_add(red, std::sync::atomic::Ordering::Relaxed);
             });
@@ -7357,21 +8938,22 @@ mod tests {
 
     #[test]
     fn protein_simd_diag_count_matches_scalar_counts() {
-        if !simd_diag_supported() {
+        if !crate::simd_diag::simd_diag_supported() {
             return;
         }
         let naa = Naa::new(MAX_UAA);
         let naa1 = naa.naa1();
         let query = [0, 1, 0, 1, 2, 2, 0, 1, 20, 20, 1, 0, 1, 0];
         let rep = [3, 0, 1, 0, 1, 2, 2, 2, 0, 1, 20, 20, 0, 1, 0, 4];
-        let mut simd = SimdDiag::default();
+        let mut simd = crate::simd_diag::SimdDiag::default();
         simd.prepare_query_aa(&query, query.len() as i32, naa1);
 
         for (band_b, band_e) in [(0, 28), (4, 17), (12, 20)] {
-            assert!(simd_diag_count_aa(
+            assert!(crate::simd_diag::simd_diag_count_aa(
                 &mut simd,
                 naa1,
                 &rep,
+                None,
                 query.len() as i32,
                 rep.len() as i32,
                 band_b,
@@ -7390,28 +8972,238 @@ mod tests {
 
     #[test]
     fn nucleotide_simd_diag_count_matches_scalar_counts() {
-        if !simd_diag_supported() {
+        if !crate::simd_diag::simd_diag_supported() {
             return;
         }
         let query = [0, 1, 2, 3, 0, 1, 2, 4, 0, 1, 2, 3, 3, 2, 1, 0];
         let rep = [3, 0, 1, 2, 3, 0, 1, 2, 4, 0, 1, 2, 3, 3, 2, 1, 0, 2];
-        let mut simd = SimdDiag::default();
-        simd.prepare_query(&query, query.len() as i32);
+        let mut simd = crate::simd_diag::SimdDiag::default();
+        simd.prepare_query(&query, query.len() as i32, false);
 
         for (band_b, band_e) in [(0, 32), (4, 20), (13, 24)] {
-            assert!(simd_diag_count(
-                &mut simd,
-                &rep,
-                query.len() as i32,
-                rep.len() as i32,
-                band_b,
-                band_e
-            ));
+            assert!(
+                crate::simd_diag::simd_diag_count_est(
+                    &mut simd,
+                    &rep,
+                    None,
+                    None,
+                    query.len() as i32,
+                    rep.len() as i32,
+                    band_b,
+                    band_e,
+                    20,
+                    0,
+                    false,
+                ) == crate::simd_diag::EstDiagStatus::Done
+            );
             let span = (band_e - band_b + 1) as usize;
             let diag: Vec<u64> = (0..span)
                 .map(|i| simd.cnt[i] as u64 | ((simd.cpx[i] as u64) << 32))
                 .collect();
             assert_eq!(diag, scalar_nt_diag_counts(&query, &rep, band_b, band_e));
         }
+    }
+
+    #[test]
+    fn memory_budget_caps_word_cache_and_rep_diag_cache() {
+        let mut opts = Options::default();
+        opts.is_est = true;
+        opts.naa = 8;
+        opts.cluster_thd = 0.9;
+        let naa = Naa::new(4);
+
+        // Regression test for audit reproducer: 1 sequence of 300 bases, T=1,
+        // budget = 4*300 + 16 = 1216 bytes must NEVER return a cache with
+        // allocated_bytes() > budget.
+        let mut one_seq = Sequence::default();
+        one_seq.data = (0..300).map(|k| ((k * 7 + k / 3) % 4) as u8).collect();
+        one_seq.size = 300;
+        let one = [one_seq];
+        for b in [0usize, 100, 1216, 1500, 2000, 2500, 4096, 8192] {
+            if let Some(wc) =
+                crate::word_cache::SeqWordCache::build(&one, 300, &opts, &naa, 1, Some(b))
+            {
+                assert!(
+                    wc.allocated_bytes() <= b,
+                    "SeqWordCache exceeded budget on 300bp reproducer: {} > {}",
+                    wc.allocated_bytes(),
+                    b
+                );
+            }
+        }
+        // Explicitly verify the exact 1216-byte budget rejects the 300bp diverse sequence
+        // (because meta + raw scratch + shard cannot fit in 1216 bytes).
+        assert!(
+            crate::word_cache::SeqWordCache::build(&one, 300, &opts, &naa, 1, Some(1216)).is_none(),
+            "1216-byte budget must reject 300bp diverse sequence"
+        );
+
+        // Multi-sequence + escape-heavy homopolymer + multi-thread budget sweep.
+        let mut seqs = Vec::new();
+        for i in 0..8usize {
+            let mut s = Sequence::default();
+            if i == 0 {
+                // Triggers EST >255 escape entry (`cnt_bits = 8`).
+                s.data = vec![0u8; 400];
+                s.size = 400;
+            } else {
+                s.data = (0..120)
+                    .map(|k| if k == 50 { 4 } else { ((i * 5 + k * 3) % 4) as u8 })
+                    .collect();
+                s.size = 120;
+            }
+            seqs.push(s);
+        }
+        let total_letter: i64 = seqs.iter().map(|s| s.size as i64).sum();
+
+        for threads in [1usize, 4] {
+            for b in [0usize, 100, 1024, 2048, 4096, 8192, 16384, 65536] {
+                if let Some(wc) = crate::word_cache::SeqWordCache::build(
+                    &seqs,
+                    total_letter,
+                    &opts,
+                    &naa,
+                    threads,
+                    Some(b),
+                ) {
+                    assert!(
+                        wc.allocated_bytes() <= b,
+                        "SeqWordCache exceeded budget (T={threads}): {} > {}",
+                        wc.allocated_bytes(),
+                        b
+                    );
+                }
+            }
+        }
+        let wc = crate::word_cache::SeqWordCache::build(
+            &seqs,
+            total_letter,
+            &opts,
+            &naa,
+            2,
+            Some(1024 * 1024),
+        )
+        .expect("SeqWordCache should build within generous budget");
+        assert!(wc.allocated_bytes() > 0 && wc.allocated_bytes() <= 1024 * 1024);
+
+        // RepDiagCache & RepBitplaneCache must strictly cap actual `Vec` capacities <= budget
+        // at every single push, and uncached reps must fall back identically.
+        for use_bp in [false, true] {
+            for budget in [0usize, 128, 1024, 2500, 8192] {
+                let mut cache = crate::simd_diag::RepDiagCache::default();
+                cache.set_budget(Some(budget));
+                for s in &seqs {
+                    cache.push_est(&s.data, use_bp);
+                    assert!(
+                        cache.allocated_bytes() <= budget,
+                        "RepDiagCache capacity exceeded budget: {} > {} (use_bp={})",
+                        cache.allocated_bytes(),
+                        budget,
+                        use_bp
+                    );
+                }
+                if budget == 2500 && crate::simd_diag::simd_diag_supported() {
+                    let query = &seqs[1].data;
+                    let rep = &seqs[7].data;
+                    let mut simd = crate::simd_diag::SimdDiag::default();
+                    simd.prepare_query(query, query.len() as i32, use_bp);
+                    let st = crate::simd_diag::simd_diag_count_est(
+                        &mut simd,
+                        rep,
+                        cache.get_est(7),
+                        cache.get_est_bp(7),
+                        query.len() as i32,
+                        rep.len() as i32,
+                        0,
+                        (query.len() + rep.len() - 2) as i32,
+                        20,
+                        0,
+                        use_bp,
+                    );
+                    assert_eq!(st, crate::simd_diag::EstDiagStatus::Done);
+                    let span = query.len() + rep.len() - 1;
+                    let diag: Vec<u64> = (0..span)
+                        .map(|i| simd.cnt[i] as u64 | ((simd.cpx[i] as u64) << 32))
+                        .collect();
+                    assert_eq!(
+                        diag,
+                        scalar_nt_diag_counts(query, rep, 0, (span - 1) as i32)
+                    );
+                }
+            }
+        }
+
+        // SmallWordTable must strictly cap actual `Vec` capacities <= budget (including rehash).
+        assert!(crate::delta_table::SmallWordTable::with_budget(4096, Some(1024)).is_none());
+        let dt_budget = 64 * 1024;
+        let mut dt = crate::delta_table::SmallWordTable::with_budget(4096, Some(dt_budget))
+            .expect("64 KiB budget should build SmallWordTable");
+        assert!(dt.allocated_bytes() <= dt_budget);
+        let words: Vec<i32> = (0..200).collect();
+        let counts: Vec<u32> = vec![1; 200];
+        let mut rejected = false;
+        for rep_idx in 0..50 {
+            let shifted: Vec<i32> = words.iter().map(|&w| w + rep_idx * 200).collect();
+            if dt.try_reserve_for_rep(shifted.len()) {
+                dt.add_dense(&shifted, &counts, rep_idx);
+            } else {
+                rejected = true;
+            }
+            assert!(
+                dt.allocated_bytes() <= dt_budget,
+                "SmallWordTable capacity exceeded budget: {} > {}",
+                dt.allocated_bytes(),
+                dt_budget
+            );
+        }
+        assert!(rejected, "SmallWordTable should eventually reject when budget fills");
+    }
+
+    #[test]
+    fn out_of_order_gz_copy_records_spills_cleanly_under_tiny_cap() {
+        use std::io::Write;
+        let recs: Vec<Vec<u8>> = (0..12)
+            .map(|i| format!(">seq_{i}\n{}\n", "ACGT".repeat(20 + i)).into_bytes())
+            .collect();
+        let mut raw = Vec::new();
+        let mut offsets = Vec::new();
+        for r in &recs {
+            offsets.push((raw.len() as u64, r.len() as i32));
+            raw.extend_from_slice(r);
+        }
+
+        let tmp_gz = std::env::temp_dir().join(format!(
+            "cdhit_test_copy_records_{}.fa.gz",
+            std::process::id()
+        ));
+        {
+            let f = std::fs::File::create(&tmp_gz).unwrap();
+            let mut enc =
+                flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            enc.write_all(&raw).unwrap();
+            enc.finish().unwrap();
+        }
+
+        // Request records in reversed (non-monotone) order.
+        let order = [11usize, 0, 9, 2, 7, 4, 10, 1, 8, 3, 6, 5];
+        let req: Vec<(u64, i32)> = order.iter().map(|&i| offsets[i]).collect();
+        let mut expected = Vec::new();
+        for &i in &order {
+            expected.extend_from_slice(&recs[i]);
+        }
+
+        // 1) In-memory arena path
+        let mut out_mem = Vec::new();
+        let mut src = RecordSource::open(tmp_gz.to_str().unwrap());
+        copy_records(&mut src, &mut out_mem, &req, 1024 * 1024);
+        assert_eq!(out_mem, expected);
+
+        // 2) Forced temp-file spill path (max_arena_bytes = 64 < total_bytes)
+        let mut out_spill = Vec::new();
+        let mut src2 = RecordSource::open(tmp_gz.to_str().unwrap());
+        copy_records(&mut src2, &mut out_spill, &req, 64);
+        assert_eq!(out_spill, expected);
+
+        let _ = std::fs::remove_file(&tmp_gz);
     }
 }

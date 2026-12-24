@@ -3,8 +3,14 @@
 //! Module layout mirrors the C++ sources one-to-one; see `NAMING.md` at the repository
 //! root for the name mapping and the small number of deliberate structural changes.
 
+pub mod band_align;
+pub mod bitplane_diag;
 pub mod cdhit_common;
 pub mod cdhit_utility;
+pub mod delta_table;
+pub mod simd_diag;
+pub mod thread_pool;
+pub mod word_cache;
 
 // One module per C++ front-end, each holding that program's `main` as
 // `pub fn main(argv: &[String])`. They are dispatched by `src/bin/cdhit.rs`, and are public

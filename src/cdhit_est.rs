@@ -49,12 +49,6 @@ pub fn main(argv: &[String]) {
     let naa_tab = Naa::new(MAX_UAA_EST);
     seq_db.naan = naa_tab.naan_array[options.naa as usize];
 
-    let mut comp_aan_idx: Vec<i32> = Vec::new();
-    if options.option_r != 0 {
-        comp_aan_idx.resize(seq_db.naan as usize, 0);
-        make_comp_short_word_index(options.naa, &naa_tab.naan_array, &mut comp_aan_idx);
-    }
-
     if options.pe_mode != 0 {
         seq_db.read_pe(&db_in, &db_in_pe, &options);
     } else {
@@ -63,7 +57,7 @@ pub fn main(argv: &[String]) {
 
     println!("total seq: {}", seq_db.sequences.len());
     seq_db.sort_divide(&mut options, true, &alphabet);
-    seq_db.do_clustering(&options, &mat, &naa_tab, &comp_aan_idx);
+    seq_db.do_clustering(&options, &mat, &naa_tab, &[]);
 
     println!("writing new database");
     if options.pe_mode != 0 {

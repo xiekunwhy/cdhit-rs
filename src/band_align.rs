@@ -8,9 +8,12 @@
 //!    - 1-instruction `vpmovdb` back-pointer store on AVX-512.
 //! 3. 100% bit-identical to upstream CD-HIT 4.8.1 across all options and edge cases.
 
+// DP entry points and ISA kernels mirror the upstream alignment signature.
+#![allow(clippy::too_many_arguments)]
+
 use crate::cdhit_common::{
-    Options, ScoreMatrix, WorkingBuffer, DP_BACK_LEFT, DP_BACK_LEFT_TOP, DP_BACK_NONE,
-    DP_BACK_TOP, FAILED_FUNC, MAX_AA, MAX_SEQ, OK_FUNC,
+    Options, ScoreMatrix, WorkingBuffer, DP_BACK_LEFT, DP_BACK_LEFT_TOP, DP_BACK_NONE, DP_BACK_TOP,
+    FAILED_FUNC, MAX_AA, MAX_SEQ, OK_FUNC,
 };
 
 #[inline(always)]
@@ -109,11 +112,7 @@ unsafe fn dp_sweep_avx512_i32(
 ) -> i32 {
     use core::arch::x86_64::*;
 
-    let mut captured_end_score = if end_i == 0 {
-        prev[end_j1 as usize]
-    } else {
-        0
-    };
+    let mut captured_end_score = if end_i == 0 { prev[end_j1 as usize] } else { 0 };
 
     let v_zero = _mm512_setzero_si512();
     let v_gap = _mm512_set1_epi32(gap_s);
@@ -224,10 +223,7 @@ unsafe fn dp_sweep_avx512_i32(
             if k + 16 <= vec_end {
                 let (v_mrow_lo, v_mrow_hi) = if is_est {
                     // For EST, indices are 0..=5 < 16, and `mrow` has 23 >= 16 entries.
-                    (
-                        _mm512_loadu_si512(mrow.as_ptr() as *const __m512i),
-                        v_zero,
-                    )
+                    (_mm512_loadu_si512(mrow.as_ptr() as *const __m512i), v_zero)
                 } else {
                     mrow_pad[..MAX_AA].copy_from_slice(mrow);
                     (
@@ -251,9 +247,8 @@ unsafe fn dp_sweep_avx512_i32(
                     let prev_diag = _mm512_loadu_si512(ps_cur_p.add(k) as *const __m512i);
                     let diag_s = _mm512_add_epi32(prev_diag, sij);
 
-                    let pb16 = _mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        pb_next_p.add(k) as *const __m128i,
-                    ));
+                    let pb16 =
+                        _mm512_cvtepu8_epi32(_mm_loadu_si128(pb_next_p.add(k) as *const __m128i));
                     let is_top_k = _mm512_cmpeq_epi32_mask(pb16, v_top_tag);
                     let top_gap = _mm512_mask_blend_epi32(is_top_k, v_gap, v_ext);
                     let prev_top = _mm512_loadu_si512(ps_next_p.add(k) as *const __m512i);
@@ -431,11 +426,7 @@ unsafe fn dp_sweep_avx2_i32(
 ) -> i32 {
     use core::arch::x86_64::*;
 
-    let mut captured_end_score = if end_i == 0 {
-        prev[end_j1 as usize]
-    } else {
-        0
-    };
+    let mut captured_end_score = if end_i == 0 { prev[end_j1 as usize] } else { 0 };
 
     let v_zero = _mm256_setzero_si256();
     let v_gap = _mm256_set1_epi32(gap_s);
@@ -685,11 +676,7 @@ fn dp_sweep_scalar_i32(
     cur: &mut [i32],
     back_mat: &mut [u8],
 ) -> i32 {
-    let mut captured_end_score = if end_i == 0 {
-        prev[end_j1 as usize]
-    } else {
-        0
-    };
+    let mut captured_end_score = if end_i == 0 { prev[end_j1 as usize] } else { 0 };
     let mut prev_p = prev.as_mut_ptr();
     let mut cur_p = cur.as_mut_ptr();
     let back_p = back_mat.as_mut_ptr();
@@ -1010,11 +997,7 @@ pub fn local_band_align_fast(
                 prev[(j - band_left) as usize] = (mat.ext_gap as i64) * j as i64;
             }
         }
-        let mut captured_end_score: i64 = if end_i == 0 {
-            prev[end_j1 as usize]
-        } else {
-            0
-        };
+        let mut captured_end_score: i64 = if end_i == 0 { prev[end_j1 as usize] } else { 0 };
         let gap_open = [mat.gap as i64, mat.ext_gap as i64];
 
         for i in 1..=len1 {
@@ -1156,9 +1139,7 @@ pub fn local_band_align_fast(
                 let prev_i = i - 1;
                 let prev_j1 = j1 + 1;
                 next_back = read_back(prev_i, prev_j1);
-                let step_delta = if j == 0 {
-                    mat.ext_gap as i64
-                } else if next_back == DP_BACK_TOP as u8 {
+                let step_delta = if j == 0 || next_back == DP_BACK_TOP as u8 {
                     mat.ext_gap as i64
                 } else {
                     gap_open[((i == len1) | (j == len2)) as usize]
@@ -1181,9 +1162,7 @@ pub fn local_band_align_fast(
                 let prev_j1 = j1 - 1;
                 let prev_j = j - 1;
                 next_back = read_back(i, prev_j1);
-                let step_delta = if i == 0 {
-                    mat.ext_gap as i64
-                } else if next_back == DP_BACK_LEFT as u8 {
+                let step_delta = if i == 0 || next_back == DP_BACK_LEFT as u8 {
                     mat.ext_gap as i64
                 } else {
                     gap_open[((i == len1) | (j == len2)) as usize]
@@ -1205,9 +1184,11 @@ pub fn local_band_align_fast(
                 let ci_pos = (i - 1) as usize;
                 let cj_pos = (j - 1) as usize;
                 let (c1, c2) = unsafe { (*seq1_p.add(ci_pos), *seq2_p.add(cj_pos)) };
-                let mut sij =
-                    unsafe { *mat.matrix.get_unchecked(c1 as usize).get_unchecked(c2 as usize) }
-                        as i64;
+                let mut sij = unsafe {
+                    *mat.matrix
+                        .get_unchecked(c1 as usize)
+                        .get_unchecked(c2 as usize)
+                } as i64;
                 if sij > 0 {
                     sij += extra_bonus(max_diag, j1) as i64;
                 }
@@ -1626,7 +1607,10 @@ mod tests {
             options,
         );
 
-        assert_eq!(f_rc, r_rc, "rc mismatch (bl={band_left}, bc={band_center}, br={band_right})");
+        assert_eq!(
+            f_rc, r_rc,
+            "rc mismatch (bl={band_left}, bc={band_center}, br={band_right})"
+        );
         if r_rc == OK_FUNC {
             assert_eq!(f_best, r_best, "best_score mismatch");
             assert_eq!(f_iden, r_iden, "iden_no mismatch");
@@ -1681,7 +1665,7 @@ mod tests {
                 };
 
                 let (mut s_prev, mut s_cur, mut s_back) = init_buffers();
-                let s_score = dp_sweep_scalar_i32(
+                let _s_score = dp_sweep_scalar_i32(
                     iseq1,
                     iseq2,
                     len1,
@@ -1726,7 +1710,7 @@ mod tests {
                             &mut a2_back,
                         )
                     };
-                    assert_eq!(a2_score, s_score, "avx2 vs scalar score mismatch");
+                    assert_eq!(a2_score, _s_score, "avx2 vs scalar score mismatch");
                     assert_eq!(a2_back, s_back, "avx2 vs scalar back_mat mismatch");
                 }
 
@@ -1759,7 +1743,7 @@ mod tests {
                             &mut a5_back,
                         )
                     };
-                    assert_eq!(a5_score, s_score, "avx512 vs scalar score mismatch");
+                    assert_eq!(a5_score, _s_score, "avx512 vs scalar score mismatch");
                     assert_eq!(a5_back, s_back, "avx512 vs scalar back_mat mismatch");
                 }
             }
@@ -1768,9 +1752,11 @@ mod tests {
 
     #[test]
     fn band_align_matches_reference_across_widths_and_long_horizontal_gaps() {
-        let mut opts = Options::default();
-        opts.is_est = true;
-        opts.global_identity = false;
+        let mut opts = Options {
+            is_est: true,
+            global_identity: false,
+            ..Options::default()
+        };
         let mut mat = ScoreMatrix::new();
         mat.set_to_na();
         let mut buf = WorkingBuffer::new(16, 256, 256, &opts);
@@ -1785,9 +1771,7 @@ mod tests {
             seq2.push(k & 3);
         }
         // Insert 28 mismatched bases in seq2.
-        for _ in 0..28 {
-            seq2.push(3);
-        }
+        seq2.extend([3u8; 28]);
         for k in 40..90u8 {
             seq1.push(k & 3);
             seq2.push(k & 3);
@@ -1806,8 +1790,10 @@ mod tests {
 
     #[test]
     fn band_align_i64_fallback_matches_reference() {
-        let mut opts = Options::default();
-        opts.is_est = false;
+        let mut opts = Options {
+            is_est: false,
+            ..Options::default()
+        };
         let mut mat = ScoreMatrix::new();
         // Make gap not divisible by MAX_SEQ so `try_i32_scale` returns `None`, forcing
         // the `i64` 2-row fallback path.

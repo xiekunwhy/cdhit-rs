@@ -11,6 +11,10 @@
 //! - **Pass 2 (fused exact `cnt + cpx`)**: Runs ONLY for candidates passing Pass 1,
 //!   computing exact `cnt[d]` and `cpx[d]` in a single pass.
 
+// SIMD kernels keep the upstream parameter lists and fixed-size lane loops.
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::needless_range_loop)]
+
 const CHUNK_BITS: usize = 496;
 const CHUNK_BYTES: usize = 62; // 496 / 8
 const REP_LEAD_PAD: usize = 64;
@@ -61,10 +65,7 @@ fn reserve_bounded<T>(v: &mut Vec<T>, add: usize, slack_bytes: &mut usize) -> bo
     let take_extra_cap = extra_desired_cap.min(extra_allowed_cap);
     let target_cap = old_cap + min_add_cap + take_extra_cap;
     v.reserve_exact(target_cap - v.len());
-    let actual_extra_bytes = v
-        .capacity()
-        .saturating_sub(need_cap)
-        .saturating_mul(elem);
+    let actual_extra_bytes = v.capacity().saturating_sub(need_cap).saturating_mul(elem);
     if actual_extra_bytes > *slack_bytes {
         *slack_bytes = 0;
         return false;
@@ -334,7 +335,9 @@ pub struct QueryBitplane {
     lo: Vec<u8>,
     hi: Vec<u8>,
     val: Vec<u8>,
+    #[cfg(target_arch = "x86_64")]
     w0: Vec<u8>,
+    #[cfg(target_arch = "x86_64")]
     w1: Vec<u8>,
     raw_seq: Vec<u8>,
 }
@@ -457,6 +460,7 @@ impl QueryBitplane {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn ensure_weights(&mut self) {
         if self.w_ready || self.len1 < 4 {
             return;
@@ -521,6 +525,7 @@ impl QueryBitplane {
 }
 
 #[inline(always)]
+#[cfg(target_arch = "x86_64")]
 fn range_mask_words(bit_lo: usize, bit_hi: usize) -> [u64; 8] {
     let mut w = [0u64; 8];
     for lane in 0..8 {
@@ -542,6 +547,7 @@ fn range_mask_words(bit_lo: usize, bit_hi: usize) -> [u64; 8] {
     w
 }
 
+#[cfg(target_arch = "x86_64")]
 const MASK_496_WORDS: [[u64; 8]; 8] = {
     let mut out = [[0u64; 8]; 8];
     let mut r = 0usize;
@@ -555,7 +561,7 @@ const MASK_496_WORDS: [[u64; 8]; 8] = {
             if bit_hi <= l0 || bit_lo >= l1 {
                 out[r][lane] = 0;
             } else {
-                let lo = if bit_lo > l0 { bit_lo - l0 } else { 0 };
+                let lo = bit_lo.saturating_sub(l0);
                 let hi = if bit_hi - l0 < 64 { bit_hi - l0 } else { 64 };
                 let len = hi - lo;
                 out[r][lane] = if len == 64 {
@@ -860,25 +866,61 @@ unsafe fn pass1_ub_avx512<const QN: bool, const RN: bool>(
                     a0 = _mm512_add_epi64(
                         a0,
                         eval_ub_with_q::<RN>(
-                            lo1, hi1, v1, QN, rl0.add(off), rh0.add(off), rv0.add(off), m_mid, top1, top2,
+                            lo1,
+                            hi1,
+                            v1,
+                            QN,
+                            rl0.add(off),
+                            rh0.add(off),
+                            rv0.add(off),
+                            m_mid,
+                            top1,
+                            top2,
                         ),
                     );
                     a1 = _mm512_add_epi64(
                         a1,
                         eval_ub_with_q::<RN>(
-                            lo1, hi1, v1, QN, rl0.add(off + 1), rh0.add(off + 1), rv0.add(off + 1), m_mid, top1, top2,
+                            lo1,
+                            hi1,
+                            v1,
+                            QN,
+                            rl0.add(off + 1),
+                            rh0.add(off + 1),
+                            rv0.add(off + 1),
+                            m_mid,
+                            top1,
+                            top2,
                         ),
                     );
                     a2 = _mm512_add_epi64(
                         a2,
                         eval_ub_with_q::<RN>(
-                            lo1, hi1, v1, QN, rl0.add(off + 2), rh0.add(off + 2), rv0.add(off + 2), m_mid, top1, top2,
+                            lo1,
+                            hi1,
+                            v1,
+                            QN,
+                            rl0.add(off + 2),
+                            rh0.add(off + 2),
+                            rv0.add(off + 2),
+                            m_mid,
+                            top1,
+                            top2,
                         ),
                     );
                     a3 = _mm512_add_epi64(
                         a3,
                         eval_ub_with_q::<RN>(
-                            lo1, hi1, v1, QN, rl0.add(off + 3), rh0.add(off + 3), rv0.add(off + 3), m_mid, top1, top2,
+                            lo1,
+                            hi1,
+                            v1,
+                            QN,
+                            rl0.add(off + 3),
+                            rh0.add(off + 3),
+                            rv0.add(off + 3),
+                            m_mid,
+                            top1,
+                            top2,
                         ),
                     );
                 }
@@ -894,25 +936,61 @@ unsafe fn pass1_ub_avx512<const QN: bool, const RN: bool>(
                     a0 = _mm512_add_epi64(
                         a0,
                         eval_ub_with_q::<RN>(
-                            lo1, hi1, v1, QN, rl0.add(off), rh0.add(off), rv0.add(off), m_end, top1, top2,
+                            lo1,
+                            hi1,
+                            v1,
+                            QN,
+                            rl0.add(off),
+                            rh0.add(off),
+                            rv0.add(off),
+                            m_end,
+                            top1,
+                            top2,
                         ),
                     );
                     a1 = _mm512_add_epi64(
                         a1,
                         eval_ub_with_q::<RN>(
-                            lo1, hi1, v1, QN, rl0.add(off + 1), rh0.add(off + 1), rv0.add(off + 1), m_end, top1, top2,
+                            lo1,
+                            hi1,
+                            v1,
+                            QN,
+                            rl0.add(off + 1),
+                            rh0.add(off + 1),
+                            rv0.add(off + 1),
+                            m_end,
+                            top1,
+                            top2,
                         ),
                     );
                     a2 = _mm512_add_epi64(
                         a2,
                         eval_ub_with_q::<RN>(
-                            lo1, hi1, v1, QN, rl0.add(off + 2), rh0.add(off + 2), rv0.add(off + 2), m_end, top1, top2,
+                            lo1,
+                            hi1,
+                            v1,
+                            QN,
+                            rl0.add(off + 2),
+                            rh0.add(off + 2),
+                            rv0.add(off + 2),
+                            m_end,
+                            top1,
+                            top2,
                         ),
                     );
                     a3 = _mm512_add_epi64(
                         a3,
                         eval_ub_with_q::<RN>(
-                            lo1, hi1, v1, QN, rl0.add(off + 3), rh0.add(off + 3), rv0.add(off + 3), m_end, top1, top2,
+                            lo1,
+                            hi1,
+                            v1,
+                            QN,
+                            rl0.add(off + 3),
+                            rh0.add(off + 3),
+                            rv0.add(off + 3),
+                            m_end,
+                            top1,
+                            top2,
                         ),
                     );
                 }
@@ -1194,6 +1272,7 @@ unsafe fn pass_exact_avx512<const QN: bool, const RN: bool>(
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 fn max_cnt_window(cnt: &[u16], span: usize, band_width: usize) -> i32 {
     if span == 0 || band_width == 0 {
         return 0;
@@ -1205,8 +1284,8 @@ fn max_cnt_window(cnt: &[u16], span: usize, band_width: usize) -> i32 {
     }
     let mut best = sum;
     for j in w..span {
-        sum += unsafe { *cnt.get_unchecked(j) } as i32
-            - unsafe { *cnt.get_unchecked(j - w) } as i32;
+        sum +=
+            unsafe { *cnt.get_unchecked(j) } as i32 - unsafe { *cnt.get_unchecked(j - w) } as i32;
         if sum > best {
             best = sum;
         }
@@ -1349,21 +1428,27 @@ pub fn bitplane_diag_est(
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (q, rep, len1, len2, band_b, band_e, band_width, min_required_aas, cnt, cpx);
+        let _ = (
+            q,
+            rep,
+            len1,
+            len2,
+            band_b,
+            band_e,
+            band_width,
+            min_required_aas,
+            cnt,
+            cpx,
+        );
         BitplaneOutcome::Unsupported
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 
-    fn scalar_ref(
-        seq1: &[u8],
-        seq2: &[u8],
-        band_b: i32,
-        band_e: i32,
-    ) -> (Vec<u16>, Vec<u16>) {
+    fn scalar_ref(seq1: &[u8], seq2: &[u8], band_b: i32, band_e: i32) -> (Vec<u16>, Vec<u16>) {
         let len1 = seq1.len() as i32;
         let len2 = seq2.len() as i32;
         let span = (band_e - band_b + 1) as usize;
@@ -1391,10 +1476,7 @@ mod tests {
                     continue;
                 }
                 if q0 == r0 && q1 == r1 && q2 == r2 && q3 == r3 {
-                    let w = 1u16
-                        + (q0 != q1) as u16
-                        + (q1 != q2) as u16
-                        + (q2 != q3) as u16;
+                    let w = 1u16 + (q0 != q1) as u16 + (q1 != q2) as u16 + (q2 != q3) as u16;
                     let idx = (d - band_b) as usize;
                     cnt[idx] += 1;
                     cpx[idx] += w;
@@ -1463,16 +1545,7 @@ mod tests {
                 let span = (be - bb + 1) as usize;
                 // Test exact full mode
                 let out = bitplane_diag_est(
-                    &mut q,
-                    rep,
-                    l1 as i32,
-                    l2 as i32,
-                    bb,
-                    be,
-                    20,
-                    0,
-                    &mut cnt,
-                    &mut cpx,
+                    &mut q, rep, l1 as i32, l2 as i32, bb, be, 20, 0, &mut cnt, &mut cpx,
                 );
                 assert_eq!(out, BitplaneOutcome::Full);
                 assert_eq!(&cnt[..span], &ref_cnt[..], "cnt mismatch case {case_idx}");
@@ -1482,18 +1555,13 @@ mod tests {
                 let true_max = max_cnt_window(&ref_cnt, span, 20);
                 if true_max > 0 {
                     let out2 = bitplane_diag_est(
-                        &mut q,
-                        rep,
-                        l1 as i32,
-                        l2 as i32,
-                        bb,
-                        be,
-                        20,
-                        true_max,
-                        &mut cnt,
-                        &mut cpx,
+                        &mut q, rep, l1 as i32, l2 as i32, bb, be, 20, true_max, &mut cnt, &mut cpx,
                     );
-                    assert_eq!(out2, BitplaneOutcome::Full, "false reject on case {case_idx}!");
+                    assert_eq!(
+                        out2,
+                        BitplaneOutcome::Full,
+                        "false reject on case {case_idx}!"
+                    );
                     assert_eq!(&cnt[..span], &ref_cnt[..]);
                     assert_eq!(&cpx[..span], &ref_cpx[..]);
                 }

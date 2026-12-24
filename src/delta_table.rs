@@ -11,6 +11,9 @@
 //! strictly ascending `rep_idx` order within each word bucket so `look_counts` is 100%
 //! bit-identical in both content and order to scanning the main `WordTable`.
 
+// Query functions mirror the main word-table interface.
+#![allow(clippy::too_many_arguments)]
+
 use crate::cdhit_common::{revcomp_kmer, IndexCount, LookCounts, OK_FUNC};
 
 const EMPTY_SLOT: u64 = 0;
@@ -164,7 +167,8 @@ impl SmallWordTable {
             self.grow_to(need_slots);
         }
         if need_used > self.used_slots.capacity() {
-            self.used_slots.reserve_exact(need_used - self.used_slots.len());
+            self.used_slots
+                .reserve_exact(need_used - self.used_slots.len());
         }
         if need_buckets > self.buckets.capacity() {
             self.buckets

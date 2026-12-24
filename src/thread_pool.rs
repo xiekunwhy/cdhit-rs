@@ -76,11 +76,12 @@ impl Drop for WaveGuard<'_> {
             // Caller is already unwinding; discard any secondary worker panic payload so
             // the pool stays clean if the caller catches the unwind.
             self.shared.panicked.store(false, Ordering::Relaxed);
-            if let Ok(mut slot) = self.shared.panic_payload.lock() {
-                *slot = None;
-            } else if let Err(poisoned) = self.shared.panic_payload.lock() {
-                *poisoned.into_inner() = None;
-            }
+            let mut slot = self
+                .shared
+                .panic_payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = None;
         }
     }
 }

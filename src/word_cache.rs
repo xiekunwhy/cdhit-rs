@@ -10,9 +10,9 @@
 //! packs into a single `u32`:
 //! - EST (`naa <= 12`, word < 2^24): `(word << 8) | count` (`cnt_bits = 8`, max inline 255)
 //! - AA  (`naa <= 5`,  word < 2^22): `(word << 10) | count` (`cnt_bits = 10`, max inline 1023)
-//! Counts exceeding the inline limit emit `(word << cnt_bits) | 0` followed by `count as u32`
-//! and set the `HAS_ESCAPE` flag on that sequence's entry so the 99.99% fast path stays
-//! completely branchless and directly indexable for software prefetching.
+//!   Counts exceeding the inline limit emit `(word << cnt_bits) | 0` followed by `count as u32`
+//!   and set the `HAS_ESCAPE` flag on that sequence's entry so the 99.99% fast path stays
+//!   completely branchless and directly indexable for software prefetching.
 //!
 //! Memory budgeting: when `budget_bytes` is `Some(b)`, the builder tracks actual `Vec`
 //! capacities (metadata, shard outer vector, per-thread `raw` scratch buffers, and all
@@ -94,12 +94,7 @@ fn try_grow_shard(
             return false;
         }
         let take = desired_delta.min(rem);
-        match used_u32.compare_exchange_weak(
-            cur,
-            cur + take,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match used_u32.compare_exchange_weak(cur, cur + take, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => break take,
             Err(actual) => cur = actual,
         }
@@ -161,10 +156,7 @@ impl SeqWordCache {
             10
         };
 
-        let budget = match budget_bytes {
-            None => 4usize * 1024 * 1024 * 1024, // 4 GiB default cap for `-M 0`
-            Some(b) => b,
-        };
+        let budget = budget_bytes.unwrap_or(4 * 1024 * 1024 * 1024);
         if budget == 0 {
             return None;
         }
@@ -325,7 +317,12 @@ impl SeqWordCache {
             // exact count and claim budget when existing shard capacity might be exceeded.
             if shard.len().saturating_add(valid_len) > shard.capacity() {
                 let need = count_encoded_u32s(slice, cnt_max);
-                if !try_grow_shard(shard, shard.len().saturating_add(need), &used_u32, eff_shard_budget_u32) {
+                if !try_grow_shard(
+                    shard,
+                    shard.len().saturating_add(need),
+                    &used_u32,
+                    eff_shard_budget_u32,
+                ) {
                     aborted.store(true, Ordering::Relaxed);
                     return None;
                 }
@@ -371,10 +368,8 @@ impl SeqWordCache {
         if t == 1 {
             let mut raw = Vec::with_capacity(max_aan);
             for idx in 0..n {
-                match encode_one(&sequences[idx], &mut raw, &mut shards[0], 0) {
-                    Some(m) => meta[idx] = m,
-                    None => return None,
-                }
+                let m = encode_one(&sequences[idx], &mut raw, &mut shards[0], 0)?;
+                meta[idx] = m;
             }
         } else {
             struct MetaPtr(*mut CacheMeta);
@@ -402,16 +397,13 @@ impl SeqWordCache {
                                 break;
                             }
                             let end_i = (start_i + chunk_size).min(n);
-                            for idx in start_i..end_i {
+                            for (idx, seq) in sequences.iter().enumerate().take(end_i).skip(start_i)
+                            {
                                 if aborted.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                let Some(m) = encode_one(
-                                    &sequences[idx],
-                                    &mut raw,
-                                    shard,
-                                    shard_idx as u16,
-                                ) else {
+                                let Some(m) = encode_one(seq, &mut raw, shard, shard_idx as u16)
+                                else {
                                     return;
                                 };
                                 unsafe {
@@ -472,7 +464,11 @@ impl SeqWordCache {
         let has_escape = (m.shard_and_flags & HAS_ESCAPE_FLAG) != 0;
         let start = m.start as usize;
         let end = start + m.len as usize;
-        let packed = unsafe { self.shards.get_unchecked(shard_idx).get_unchecked(start..end) };
+        let packed = unsafe {
+            self.shards
+                .get_unchecked(shard_idx)
+                .get_unchecked(start..end)
+        };
         CachedWords {
             packed,
             skip: m.skip,

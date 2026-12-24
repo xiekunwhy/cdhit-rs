@@ -9,6 +9,9 @@
 //! - per-position `qc == 0xFF` branching (by splitting `TTTT` into group 0);
 //! - fallback to scalar on AVX2-only x86_64 and ARM NEON hosts.
 
+// Vector kernels keep the scalar implementation's parameter lists.
+#![allow(clippy::too_many_arguments)]
+
 /// Longest query the `u16` accumulators can take: `cpx` adds up to 4 per matching position.
 pub const SIMD_DIAG_MAX_LEN1: i32 = 16383;
 
@@ -95,10 +98,7 @@ fn reserve_bounded<T>(v: &mut Vec<T>, add: usize, slack_bytes: &mut usize) -> bo
     let take_extra_cap = extra_desired_cap.min(extra_allowed_cap);
     let target_cap = old_cap + min_add_cap + take_extra_cap;
     v.reserve_exact(target_cap - v.len());
-    let actual_extra_bytes = v
-        .capacity()
-        .saturating_sub(need_cap)
-        .saturating_mul(elem);
+    let actual_extra_bytes = v.capacity().saturating_sub(need_cap).saturating_mul(elem);
     if actual_extra_bytes > *slack_bytes {
         *slack_bytes = 0;
         return false;
@@ -351,7 +351,10 @@ impl RepDiagCache {
     }
 
     #[inline]
-    pub fn get_est_bp(&self, rep_table_idx: usize) -> Option<crate::bitplane_diag::RepBitplane<'_>> {
+    pub fn get_est_bp(
+        &self,
+        rep_table_idx: usize,
+    ) -> Option<crate::bitplane_diag::RepBitplane<'_>> {
         self.bp.get(rep_table_idx)
     }
 
@@ -956,15 +959,48 @@ unsafe fn run_est_chunk_padded(
     match backend {
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx512 => {
-            avx512_est_dispatch(bs, cs, active_start, active_end, rep.as_ptr(), o0, nt, weight, cnt, cpx);
+            avx512_est_dispatch(
+                bs,
+                cs,
+                active_start,
+                active_end,
+                rep.as_ptr(),
+                o0,
+                nt,
+                weight,
+                cnt,
+                cpx,
+            );
         }
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx2 => {
-            avx2_est_dispatch(bs, cs, active_start, active_end, rep.as_ptr(), o0, nt, weight, cnt, cpx);
+            avx2_est_dispatch(
+                bs,
+                cs,
+                active_start,
+                active_end,
+                rep.as_ptr(),
+                o0,
+                nt,
+                weight,
+                cnt,
+                cpx,
+            );
         }
         #[cfg(target_arch = "aarch64")]
         SimdBackend::Neon => {
-            neon_est_dispatch(bs, cs, active_start, active_end, rep.as_ptr(), o0, nt, weight, cnt, cpx);
+            neon_est_dispatch(
+                bs,
+                cs,
+                active_start,
+                active_end,
+                rep.as_ptr(),
+                o0,
+                nt,
+                weight,
+                cnt,
+                cpx,
+            );
         }
         SimdBackend::None => unreachable!(),
     }
@@ -1029,12 +1065,7 @@ unsafe fn run_aa_chunk(
             edge.clear();
             edge.resize(need, u16::MAX);
             edge[..copy_len].copy_from_slice(&rep[src_start..]);
-            dispatch(
-                mid_end,
-                active_end,
-                edge.as_ptr(),
-                o0 - src_start as isize,
-            );
+            dispatch(mid_end, active_end, edge.as_ptr(), o0 - src_start as isize);
         }
     } else {
         let wu = w as usize;
@@ -1147,7 +1178,8 @@ pub fn simd_diag_count_est(
                 has_skip = true;
                 break;
             }
-            simd.fallback_ra.push((c0 << 6) | (c1 << 4) | (c2 << 2) | c3);
+            simd.fallback_ra
+                .push((c0 << 6) | (c1 << 4) | (c2 << 2) | c3);
         }
         if has_skip {
             use_fallback_rb = true;
@@ -1227,18 +1259,27 @@ pub fn simd_diag_count_est(
                     let active_start = lower_bound_u32(bs, 1 - chunk_o0 - w);
                     let active_end = lower_bound_u32(bs, nr_i - chunk_o0);
                     if active_start < active_end {
-                        let dispatch = |i0: usize, i1: usize, ptr: *const u8, off: isize| match backend {
-                            #[cfg(target_arch = "x86_64")]
-                            SimdBackend::Avx512 => avx512_est_dispatch(bs, cs, i0, i1, ptr, off, nt, 1, cnt_p, cpx_p),
-                            #[cfg(target_arch = "x86_64")]
-                            SimdBackend::Avx2 => avx2_est_dispatch(bs, cs, i0, i1, ptr, off, nt, 1, cnt_p, cpx_p),
-                            #[cfg(target_arch = "aarch64")]
-                            SimdBackend::Neon => neon_est_dispatch(bs, cs, i0, i1, ptr, off, nt, 1, cnt_p, cpx_p),
-                            SimdBackend::None => unreachable!(),
-                        };
+                        let dispatch =
+                            |i0: usize, i1: usize, ptr: *const u8, off: isize| match backend {
+                                #[cfg(target_arch = "x86_64")]
+                                SimdBackend::Avx512 => avx512_est_dispatch(
+                                    bs, cs, i0, i1, ptr, off, nt, 1, cnt_p, cpx_p,
+                                ),
+                                #[cfg(target_arch = "x86_64")]
+                                SimdBackend::Avx2 => {
+                                    avx2_est_dispatch(bs, cs, i0, i1, ptr, off, nt, 1, cnt_p, cpx_p)
+                                }
+                                #[cfg(target_arch = "aarch64")]
+                                SimdBackend::Neon => {
+                                    neon_est_dispatch(bs, cs, i0, i1, ptr, off, nt, 1, cnt_p, cpx_p)
+                                }
+                                SimdBackend::None => unreachable!(),
+                            };
                         if nr_i >= w {
-                            let mid_start = lower_bound_u32(bs, -chunk_o0).clamp(active_start, active_end);
-                            let mid_end = lower_bound_u32(bs, nr_i - chunk_o0 - w + 1).clamp(mid_start, active_end);
+                            let mid_start =
+                                lower_bound_u32(bs, -chunk_o0).clamp(active_start, active_end);
+                            let mid_end = lower_bound_u32(bs, nr_i - chunk_o0 - w + 1)
+                                .clamp(mid_start, active_end);
                             if mid_start < mid_end {
                                 dispatch(mid_start, mid_end, ra.as_ptr(), chunk_o0);
                             }
@@ -1248,7 +1289,12 @@ pub fn simd_diag_count_est(
                                 simd.edge_u8.clear();
                                 simd.edge_u8.resize(wu + copy_len + wu, 0x00);
                                 simd.edge_u8[wu..wu + copy_len].copy_from_slice(&ra[..copy_len]);
-                                dispatch(active_start, mid_start, simd.edge_u8.as_ptr(), wu as isize + chunk_o0);
+                                dispatch(
+                                    active_start,
+                                    mid_start,
+                                    simd.edge_u8.as_ptr(),
+                                    wu as isize + chunk_o0,
+                                );
                             }
                             if mid_end < active_end {
                                 let wu = w as usize;
@@ -1257,14 +1303,24 @@ pub fn simd_diag_count_est(
                                 simd.edge_u8.clear();
                                 simd.edge_u8.resize(copy_len + wu, 0x00);
                                 simd.edge_u8[..copy_len].copy_from_slice(&ra[src_start..]);
-                                dispatch(mid_end, active_end, simd.edge_u8.as_ptr(), chunk_o0 - src_start as isize);
+                                dispatch(
+                                    mid_end,
+                                    active_end,
+                                    simd.edge_u8.as_ptr(),
+                                    chunk_o0 - src_start as isize,
+                                );
                             }
                         } else {
                             let wu = w as usize;
                             simd.edge_u8.clear();
                             simd.edge_u8.resize(wu + ra.len() + wu, 0x00);
                             simd.edge_u8[wu..wu + ra.len()].copy_from_slice(ra);
-                            dispatch(active_start, active_end, simd.edge_u8.as_ptr(), wu as isize + chunk_o0);
+                            dispatch(
+                                active_start,
+                                active_end,
+                                simd.edge_u8.as_ptr(),
+                                wu as isize + chunk_o0,
+                            );
                         }
                     }
                 }

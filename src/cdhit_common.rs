@@ -2090,7 +2090,14 @@ impl WordTable {
     /// For protein (`!is_est`), `diag_test_aapn` is called ~1x per rep on typical datasets,
     /// so we skip eager 2-mer caching and let `simd_diag_count_aa` encode on demand.
     #[inline]
-    pub fn push_rep_meta(&mut self, seq_idx: usize, seq: &Sequence, is_est: bool, cluster_thd: f64, _naa1: i32) {
+    pub fn push_rep_meta(
+        &mut self,
+        seq_idx: usize,
+        seq: &Sequence,
+        is_est: bool,
+        cluster_thd: f64,
+        _naa1: i32,
+    ) {
         self.sequences.push(seq_idx);
         self.rep_len.push(seq.size);
         self.rep_cid.push(seq.cluster_id);
@@ -2616,9 +2623,8 @@ impl WordTable {
                         if last_idx >= lo_rep && first_idx < hi_rep {
                             if first_idx < lo_rep {
                                 if row_len > 16 {
-                                    let slice = unsafe {
-                                        core::slice::from_raw_parts(ic_p, row_len)
-                                    };
+                                    let slice =
+                                        unsafe { core::slice::from_raw_parts(ic_p, row_len) };
                                     let skip = slice.partition_point(|x| x.index < lo_rep);
                                     ic_p = unsafe { ic_p.add(skip) };
                                 } else {
@@ -2753,9 +2759,8 @@ impl WordTable {
                         if last_idx >= lo_rep && first_idx < hi_rep {
                             if first_idx < lo_rep {
                                 if row_len > 16 {
-                                    let slice = unsafe {
-                                        core::slice::from_raw_parts(ic_p, row_len)
-                                    };
+                                    let slice =
+                                        unsafe { core::slice::from_raw_parts(ic_p, row_len) };
                                     let skip = slice.partition_point(|x| x.index < lo_rep);
                                     ic_p = unsafe { ic_p.add(skip) };
                                 } else {
@@ -4430,7 +4435,13 @@ impl SequenceDB {
                 seg_size = seq.size as usize;
             }
 
-            copy_one_record(&mut fin, &mut fout, &mut copy_buf, seq.des_begin, seq.tot_length);
+            copy_one_record(
+                &mut fin,
+                &mut fout,
+                &mut copy_buf,
+                seq.des_begin,
+                seq.tot_length,
+            );
         }
         let _ = std::io::Write::flush(&mut fout);
     }
@@ -6190,18 +6201,16 @@ fn check_one_est_meta(
 
     for comp in 0..2 {
         let mut hi_rep = base_hi_rep;
-        if comp != 0 {
-            if !options.cluster_best && flag != 0 {
-                if meta.cluster_id == 0 {
-                    break;
-                }
-                let cid_hi = table.rep_cid.partition_point(|&cid| cid < meta.cluster_id) as i32;
-                if cid_hi < hi_rep {
-                    hi_rep = cid_hi;
-                }
-                if lo_rep >= hi_rep {
-                    break;
-                }
+        if comp != 0 && !options.cluster_best && flag != 0 {
+            if meta.cluster_id == 0 {
+                break;
+            }
+            let cid_hi = table.rep_cid.partition_point(|&cid| cid < meta.cluster_id) as i32;
+            if cid_hi < hi_rep {
+                hi_rep = cid_hi;
+            }
+            if lo_rep >= hi_rep {
+                break;
             }
         }
 
@@ -6572,8 +6581,8 @@ fn encode_slice_legacy(
         let mut encode = 0i32;
         let mut k1 = naa - 1;
         for k in 0..naa as usize {
-            encode = encode
-                .wrapping_add((word[k] as i32).wrapping_mul(naa_tab.naan_array[k1 as usize]));
+            encode =
+                encode.wrapping_add((word[k] as i32).wrapping_mul(naa_tab.naan_array[k1 as usize]));
             k1 -= 1;
         }
         buf.word_encodes[j] = encode;
@@ -6864,13 +6873,7 @@ impl SequenceDB {
         } else {
             word_table.add_word_counts_dense(&buf.unique_words, &buf.unique_counts, wt_idx);
         }
-        word_table.push_rep_meta(
-            seq_idx,
-            seq,
-            options.is_est,
-            options.cluster_thd,
-            naa1,
-        );
+        word_table.push_rep_meta(seq_idx, seq, options.is_est, options.cluster_thd, naa1);
     }
 
     /// Insert a representative whose `check_one` returned early via `len < min_red`.
@@ -7341,7 +7344,8 @@ impl SequenceDB {
                 None => Some(crate::delta_table::SmallWordTable::new(init_cap)),
                 Some(rem) => {
                     let dt_cap = (rem / 4).min(4 * 1024 * 1024);
-                    let dt = crate::delta_table::SmallWordTable::with_budget(init_cap, Some(dt_cap));
+                    let dt =
+                        crate::delta_table::SmallWordTable::with_budget(init_cap, Some(dt_cap));
                     if dt.is_some() {
                         cache_budget = Some(rem.saturating_sub(dt_cap));
                     }
@@ -7354,8 +7358,9 @@ impl SequenceDB {
 
         // Pre-encode every sequence's unique (word, count) once in parallel when multi-block
         // clustering is expected (skip on single-block `-T 1` where each sequence is encoded once).
-        let need_word_cache =
-            t > 1 || n > opts.max_sequences || (self.total_letter.max(0) as usize) > opts.max_entries;
+        let need_word_cache = t > 1
+            || n > opts.max_sequences
+            || (self.total_letter.max(0) as usize) > opts.max_entries;
         let word_cache = if need_word_cache {
             let wc = crate::word_cache::SeqWordCache::build(
                 &self.sequences,
@@ -7380,18 +7385,17 @@ impl SequenceDB {
             None
         };
         let max_len = self.max_len;
-        let ensure_workers =
-            |params: &mut Vec<WorkingParam>, buffers: &mut Vec<WorkingBuffer>| {
-                while buffers.len() < t {
-                    params.push(WorkingParam::new(aa1_cutoff, aas_cutoff, aan_cutoff));
-                    buffers.push(WorkingBuffer::new(
-                        worker_init_cap,
-                        max_len,
-                        max_len,
-                        options,
-                    ));
-                }
-            };
+        let ensure_workers = |params: &mut Vec<WorkingParam>, buffers: &mut Vec<WorkingBuffer>| {
+            while buffers.len() < t {
+                params.push(WorkingParam::new(aa1_cutoff, aas_cutoff, aan_cutoff));
+                buffers.push(WorkingBuffer::new(
+                    worker_init_cap,
+                    max_len,
+                    max_len,
+                    options,
+                ));
+            }
+        };
 
         let mut batch_ids: Vec<usize> = Vec::new();
         let mut spec_out: Vec<(i32, SeqMeta)> = Vec::new();
@@ -7400,7 +7404,11 @@ impl SequenceDB {
         } else {
             (t * 8).clamp(64, 128)
         };
-        let micro_chunk_k = if options.is_est { 4usize } else { spec_batch_cap };
+        let micro_chunk_k = if options.is_est {
+            4usize
+        } else {
+            spec_batch_cap
+        };
         let spec_warmup_reps = if options.is_est { 8usize } else { 64usize };
         let spec_min_rem = if options.is_est { 16usize } else { 64usize };
         let defer_clear_for_stale =
@@ -7563,6 +7571,7 @@ impl SequenceDB {
                     );
 
                     // Helper closure structs for parallel wave over `batch_ids[wave_start..bn]`.
+                    #[allow(clippy::type_complexity)]
                     struct SpecSlots<'a> {
                         params_ptr: *mut WorkingParam,
                         bufs_ptr: *mut WorkingBuffer,
@@ -7641,7 +7650,10 @@ impl SequenceDB {
                     // Worker 0 participated in the speculative wave above, so `buffers[0]` no
                     // longer necessarily holds `last_encoded_idx`.
                     buf0_encoded_idx = None;
-                    let dt = delta_table.as_mut().unwrap();
+                    let dt = match delta_table.as_mut() {
+                        Some(dt) => dt,
+                        None => unreachable!(),
+                    };
                     let mut committed = 0usize;
                     let mut break_batch = false;
                     while committed < bn && !block_full && !break_batch {
@@ -7864,11 +7876,11 @@ impl SequenceDB {
                                 }
                             }
 
-                            if (ks + 1) % 1000 == 0 {
+                            if (ks + 1).is_multiple_of(1000) {
                                 let size = self.rep_seqs.len();
                                 cdhit_print!(".");
                                 let _ = std::io::stdout().flush();
-                                if (ks + 1) % 10000 == 0 {
+                                if (ks + 1).is_multiple_of(10000) {
                                     cdhit_println!(
                                         "\r..........{:9}  finished  {:9}  clusters",
                                         ks + 1,
@@ -7918,9 +7930,10 @@ impl SequenceDB {
                                     let options = c.g.options;
                                     let rem = c.batch_ids.len() - c.wave_start;
                                     loop {
-                                        let start = c
-                                            .cursor
-                                            .fetch_add(c.step, std::sync::atomic::Ordering::Relaxed);
+                                        let start = c.cursor.fetch_add(
+                                            c.step,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
                                         if start >= rem {
                                             break;
                                         }
@@ -9006,18 +9019,22 @@ mod tests {
 
     #[test]
     fn memory_budget_caps_word_cache_and_rep_diag_cache() {
-        let mut opts = Options::default();
-        opts.is_est = true;
-        opts.naa = 8;
-        opts.cluster_thd = 0.9;
+        let opts = Options {
+            is_est: true,
+            naa: 8,
+            cluster_thd: 0.9,
+            ..Options::default()
+        };
         let naa = Naa::new(4);
 
         // Regression test for audit reproducer: 1 sequence of 300 bases, T=1,
         // budget = 4*300 + 16 = 1216 bytes must NEVER return a cache with
         // allocated_bytes() > budget.
-        let mut one_seq = Sequence::default();
-        one_seq.data = (0..300).map(|k| ((k * 7 + k / 3) % 4) as u8).collect();
-        one_seq.size = 300;
+        let one_seq = Sequence {
+            data: (0..300).map(|k| ((k * 7 + k / 3) % 4) as u8).collect(),
+            size: 300,
+            ..Sequence::default()
+        };
         let one = [one_seq];
         for b in [0usize, 100, 1216, 1500, 2000, 2500, 4096, 8192] {
             if let Some(wc) =
@@ -9048,7 +9065,13 @@ mod tests {
                 s.size = 400;
             } else {
                 s.data = (0..120)
-                    .map(|k| if k == 50 { 4 } else { ((i * 5 + k * 3) % 4) as u8 })
+                    .map(|k| {
+                        if k == 50 {
+                            4
+                        } else {
+                            ((i * 5 + k * 3) % 4) as u8
+                        }
+                    })
                     .collect();
                 s.size = 120;
             }
@@ -9156,7 +9179,10 @@ mod tests {
                 dt_budget
             );
         }
-        assert!(rejected, "SmallWordTable should eventually reject when budget fills");
+        assert!(
+            rejected,
+            "SmallWordTable should eventually reject when budget fills"
+        );
     }
 
     #[test]
@@ -9178,8 +9204,7 @@ mod tests {
         ));
         {
             let f = std::fs::File::create(&tmp_gz).unwrap();
-            let mut enc =
-                flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
             enc.write_all(&raw).unwrap();
             enc.finish().unwrap();
         }

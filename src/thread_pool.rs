@@ -292,7 +292,10 @@ mod tests {
                 // Deliberately outlive worker 0's panic so any missing WaveGuard would
                 // trigger a use-after-free when reading `c.sentinel`.
                 std::thread::sleep(std::time::Duration::from_millis(15));
-                let acc: u64 = c.sentinel.iter().copied().sum();
+                let acc = c
+                    .sentinel
+                    .iter()
+                    .fold(0u64, |sum, value| sum.wrapping_add(*value));
                 assert_eq!(acc, 0xDEAD_BEEF_CAFE_BABEu64.wrapping_mul(1024));
                 c.finished.fetch_add(1, Ordering::SeqCst);
                 out.fetch_add(1, Ordering::SeqCst);
